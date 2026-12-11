@@ -45,6 +45,7 @@ pub struct DoctorAck {
 pub struct RepoDoctorSummary {
     pub repo_id: String,
     pub repo_name: String,
+    pub inventory_stale: bool,
     pub schema_drift: Vec<String>,
     pub new_models: Vec<String>,
     #[serde(default)]
@@ -365,7 +366,15 @@ fn scan_repo_readonly(repo_dir: &Path, models_toml: &str) -> Option<RepoDoctorSu
         })
         .unwrap_or_default();
 
-    let caps_val = get_meta("capabilities");
+    let caps_val = get_meta("capabilities").filter(|_| {
+        let host = if get_meta("capabilities_host") == Some(serde_json::json!("orca")) {
+            crate::orca::HostKind::Orca
+        } else {
+            crate::orca::HostKind::T3
+        };
+        let stamp = crate::catalog::stamp(host, models_toml);
+        !crate::catalog::refresh_due(&conn, host, &stamp).unwrap_or(true)
+    });
     let new_models: Vec<String> = caps_val
         .as_ref()
         .map(|caps| {
@@ -408,6 +417,7 @@ fn scan_repo_readonly(repo_dir: &Path, models_toml: &str) -> Option<RepoDoctorSu
     Some(RepoDoctorSummary {
         repo_id,
         repo_name,
+        inventory_stale: caps_val.is_none(),
         schema_drift,
         new_models,
         removed_models,
@@ -527,14 +537,15 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
             format!("DRIFT({})", r.schema_drift.join("; "))
         };
         lines.push(format!(
-            "REPO        {} ({}) · 7d attempts={} overrides={} stalls={} open={} · t3_schema={}",
+            "REPO        {} ({}) · 7d attempts={} overrides={} stalls={} open={} · t3_schema={} · inventory={}",
             r.repo_name,
             &r.repo_id[..r.repo_id.len().min(8)],
             r.attempts_7d,
             r.overrides_7d,
             r.infra_stalls_7d,
             r.open_reserved,
-            drift_str
+            drift_str,
+            if r.inventory_stale { "stale" } else { "fresh" }
         ));
     }
     for iss in issues.iter().take(20) {
@@ -618,6 +629,7 @@ pub fn self_install(ltg_home: &Path, from_exe: &Path) -> LtgResult<String> {
             format!("failed to activate new ltg.exe (rolled back): {e}"),
         ));
     }
+    crate::catalog::sync_bundled(ltg_home)?;
     // Best-effort cleanup of previously retired binaries no longer held open.
     if let Ok(entries) = fs::read_dir(&bin_dir) {
         for entry in entries.flatten() {
@@ -697,6 +709,28 @@ mod tests {
         assert!(rep2.issues.is_empty());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_updates_only_unmodified_defaults() {
+        let home = tmp_home("catalog");
+        let models = home.join("models.toml");
+        let old = "schema = 3\n# prior release";
+        fs::write(&models, old).unwrap();
+        fs::write(home.join("bundled.sha256"), crate::catalog::revision(old)).unwrap();
+        crate::catalog::sync_bundled(&home).unwrap();
+        assert_eq!(
+            fs::read_to_string(&models).unwrap(),
+            crate::common::DEFAULT_MODELS_TOML
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("models.toml.previous")).unwrap(),
+            old
+        );
+        fs::write(&models, "custom!").unwrap();
+        crate::catalog::sync_bundled(&home).unwrap();
+        assert_eq!(fs::read_to_string(&models).unwrap(), "custom!");
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

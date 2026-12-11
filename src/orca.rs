@@ -201,24 +201,29 @@ pub fn build_worker_start_args(
     })
 }
 
-pub fn build_roll_command(orca_exe: Option<&Path>, agent: Option<&str>) -> Value {
+pub fn build_roll_command(orca_exe: Option<&Path>, driver: &crate::route::RouteDecision) -> Value {
     let exe_str = orca_exe
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "orca.exe".to_string());
-    let agent_id = agent.unwrap_or("<your-agent>");
-    let argv = vec![
+    let agent_id = provider_to_orca_agent(&driver.provider_instance);
+    let mut argv = vec![
         "agent".to_string(),
         "launch".to_string(),
         "--environment".to_string(),
         "local".to_string(),
         "--agent".to_string(),
         agent_id.to_string(),
+        "--model".to_string(),
+        driver.model.clone(),
         "--worktree".to_string(),
         "current".to_string(),
         "--prompt".to_string(),
-        "ltg wake".to_string(),
+        "Resume this project as the sole main driver. Call ltg_wake with host=orca and your session ID, then follow the project contract.".to_string(),
         "--json".to_string(),
     ];
+    if agent_id != "opencode" {
+        argv.extend(["--effort".to_string(), driver.effort_value.clone()]);
+    }
     let mut cmd_parts = vec!["&".to_string(), ps1_quote(&exe_str)];
     cmd_parts.extend(argv.iter().map(|a| ps1_quote(a)));
     json!({

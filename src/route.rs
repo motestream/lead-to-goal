@@ -34,6 +34,7 @@ const KNOWN_EFFORTS: &[&str] = &[
     "max",
     "ultra",
     "ultrathink",
+    "persistent",
     "top",
 ];
 
@@ -141,6 +142,7 @@ struct ModelsCatalog {
     pools: BTreeMap<String, PoolSpec>,
     models: Vec<ModelSpec>,
     ladders: BTreeMap<String, LadderSpec>,
+    driver: Option<LadderSpec>,
     #[serde(default)]
     ignored_models: Vec<IgnoredModel>,
 }
@@ -249,6 +251,10 @@ fn parse_group(group: &str) -> LtgResult<Vec<(&str, &str)>> {
     Ok(peers)
 }
 
+pub fn validate_catalog(models_toml: &str) -> LtgResult<()> {
+    load_catalog(models_toml).map(|_| ())
+}
+
 fn load_catalog(models_toml: &str) -> LtgResult<ModelsCatalog> {
     let catalog: ModelsCatalog = toml::from_str(models_toml)?;
     if catalog.schema != EXPECTED_SCHEMA {
@@ -271,7 +277,8 @@ fn load_catalog(models_toml: &str) -> LtgResult<ModelsCatalog> {
             ),
         ));
     }
-    for (kind, ladder) in &catalog.ladders {
+    for (kind, ladder) in catalog.ladders.iter().map(|(k,v)| (k.as_str(),v))
+        .chain(catalog.driver.iter().map(|v| ("driver", v))) {
         for r in 1..=3 {
             let groups = ladder.rung(r);
             if groups.is_empty() {
@@ -295,6 +302,12 @@ fn load_catalog(models_toml: &str) -> LtgResult<ModelsCatalog> {
                         ));
                     }
                     for spec in matching {
+                        if effort == "persistent" || spec.allowed_efforts.iter()
+                            .position(|e| e == "persistent")
+                            .is_some_and(|i| i + 1 != spec.allowed_efforts.len()) {
+                            return Err(LtgError::new("invalid_catalog",
+                                "persistent must be last in allowed_efforts and cannot be a ladder default"));
+                        }
                         if !spec.allowed_efforts.iter().any(|e| e == effort) {
                             return Err(LtgError::new(
                                 "invalid_catalog",
@@ -388,8 +401,10 @@ fn resolve_effort_with_steps(
                 ),
             )
         })?;
-    let target = base_idx + effort_steps;
-    let max_idx = spec.allowed_efforts.len() - 1;
+    let target = base_idx.saturating_add(effort_steps);
+    // Persistent can run for hours. Neither retries nor "top" opt in.
+    let max_idx = spec.allowed_efforts.iter().rposition(|v| v != "persistent")
+        .ok_or_else(|| LtgError::new("invalid_effort", "no automatic effort"))?;
     let capped = target > max_idx;
     Ok((spec.allowed_efforts[target.min(max_idx)].clone(), capped))
 }
@@ -411,7 +426,7 @@ fn clamp_effort_to_allowed(
             return Ok((found.clone(), true));
         }
     }
-    if let Some(first) = allowed.first() {
+    if let Some(first) = allowed.iter().find(|v| v.as_str() != "persistent") {
         return Ok((first.clone(), true));
     }
     Err(LtgError::new(
@@ -431,7 +446,7 @@ fn resolve_explicit_effort(
     validate_effort_name(desired)?;
     if desired == "top" {
         let top = allowed
-            .last()
+            .iter().rfind(|v| v.as_str() != "persistent")
             .cloned()
             .ok_or_else(|| LtgError::new("invalid_catalog", "model has empty allowed_efforts"))?;
         return Ok((top, false));
@@ -489,9 +504,7 @@ fn effective_allowed_efforts(spec: &ModelSpec, live: Option<&LiveCapabilities>) 
             .filter(|e| live_efforts.iter().any(|le| le == *e))
             .cloned()
             .collect();
-        if !filtered.is_empty() {
-            return filtered;
-        }
+        return filtered;
     }
     spec.allowed_efforts.clone()
 }
@@ -819,6 +832,56 @@ pub fn select_route(
     now_epoch_secs: u64,
 ) -> LtgResult<RouteDecision> {
     let (role, default_isolation) = kind_spec(&req.kind)?;
+    select(
+        models_toml,
+        req,
+        capabilities_json,
+        quotas,
+        uses_24h,
+        now_epoch_secs,
+        (role, default_isolation),
+    )
+}
+
+/// A driver is a host session, never an eighth dispatch verb or an attempt.
+pub fn select_driver(
+    models: &str,
+    stakes: Stakes,
+    context: usize,
+    caps: &Value,
+    quotas: &[QuotaEntry],
+    now: u64,
+) -> LtgResult<RouteDecision> {
+    let req = RouteRequest {
+        kind: "driver".into(),
+        stakes,
+        stakes_reason: Some("driver workload".into()),
+        attempt: 0,
+        est_ctx_tok: context,
+        need: None,
+        exclude_vendors: vec![],
+        override_model: None,
+        override_provider: None,
+        override_effort: None,
+        override_reason: None,
+        requested_isolation: None,
+    };
+    select(
+        models,
+        &req,
+        Some(caps),
+        quotas,
+        &HashMap::new(),
+        now,
+        ("driver", "shared"),
+    )
+}
+
+fn select(
+    models_toml: &str, req: &RouteRequest, capabilities_json: Option<&Value>,
+    quotas: &[QuotaEntry], uses_24h: &HashMap<String, usize>, now_epoch_secs: u64,
+    (role, default_isolation): (&str, &str),
+) -> LtgResult<RouteDecision> {
     if req.stakes != Stakes::Routine
         && req
             .stakes_reason
@@ -848,17 +911,22 @@ pub fn select_route(
     }
 
     let catalog = load_catalog(models_toml)?;
-    let ladder = catalog
-        .ladders
-        .get(&req.kind)
+    let ladder = if role == "driver" {
+        catalog.driver.as_ref()
+    } else {
+        catalog.ladders.get(&req.kind)
+    }
         .ok_or_else(|| LtgError::new("invalid_kind", format!("missing ladder for {}", req.kind)))?;
     let available = capabilities_json.and_then(extract_live_capabilities);
+    if role == "driver" && available.is_none() {
+        return Err(LtgError::new("missing_capabilities", "refresh host capabilities first"));
+    }
     let isolation = req
         .requested_isolation
         .clone()
         .unwrap_or_else(|| default_isolation.to_string());
 
-    let level = req.stakes.base_level() + req.attempt;
+    let level = req.stakes.base_level().saturating_add(req.attempt);
     let start_rung = level.min(3);
     let effort_steps = level.saturating_sub(3);
 
@@ -1009,7 +1077,8 @@ pub fn select_route(
                     instance_index += 1;
 
                     if let Some(ref avail) = available
-                        && !avail.allows(&spec.provider_instance, &spec.id)
+                        && (!avail.allows(&spec.provider_instance, &spec.id)
+                            || (role == "driver" && !avail.available.contains(&(spec.provider_instance.clone(), spec.id.clone()))))
                     {
                         skip_notes.push(format!("{}:{}[unavail]", spec.provider_instance, spec.id));
                         continue;
@@ -1035,6 +1104,10 @@ pub fn select_route(
                         continue;
                     }
                     let effective = effective_allowed_efforts(spec, available.as_ref());
+                    if effective.is_empty() || (req.override_effort.as_deref() != Some("persistent")
+                        && effective.iter().all(|v| v == "persistent")) {
+                        continue;
+                    }
                     let (effort, effort_capped) = match req.override_effort.as_deref() {
                         Some(ov) => resolve_explicit_effort(spec, ov, &effective)?,
                         None => {
@@ -1253,7 +1326,7 @@ mod tests {
     #[test]
     fn within_rung_fitness_and_peer_rotation_fix_hydrogen_monopoly() {
         let now = 1_800_000_000;
-        // Even with empty/stale quotas, edit R1 picks gpt-6.2-sol@medium (FC2@med 38.3% vs Sonnet 15.0%)!
+        // Even with empty/stale quotas, edit R1 uses the configured medium-effort worker.
         let d1 = select_route(DEFAULT_MODELS_TOML, &base_req("edit"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(d1.model, "gpt-6.2-sol");
         assert_eq!(d1.effort_key, "reasoningEffort");
@@ -1303,7 +1376,7 @@ mod tests {
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d.rung, 3);
         assert_eq!(d.level, 4);
-        assert_eq!(d.model, "claude-fable-5-2");
+        assert_eq!(d.model, "gpt-6.3-astra");
         assert_eq!(d.effort_value, "xhigh");
 
         // Excluding anthropic and openai selects Google's neon at xhigh (capped from xhigh+1 -> xhigh).
@@ -1381,6 +1454,8 @@ mod tests {
         let mut req = base_req("design");
         req.stakes = Stakes::Critical;
         req.stakes_reason = Some("major strategy".into());
+        // Simulate an independent challenge to the OpenAI driver.
+        req.exclude_vendors = vec!["openai".into()];
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d.model, "gemini-4-neon");
 
@@ -1472,13 +1547,13 @@ mod tests {
     }
 
     #[test]
-    fn live_catalog_detection_ignores_disabled_and_tracks_all_44_models() {
+    fn live_catalog_detection_ignores_disabled_and_tracks_all_models() {
         let caps = json!({
             "providers": [
                 {
                     "providerInstanceId": "codex", "canRunChildTask": true,
                     "models": [
-                        {"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-6.1-terra"},
+                        {"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-6.3-astra"}, {"id": "gpt-6.1-terra"},
                         {"id": "gpt-6.1-sol"}, {"id": "gpt-6-astra"}, {"id": "gpt-6-sol"},
                         {"id": "gpt-6-luna"}, {"id": "gpt-5.6-luna"}
                     ]
@@ -1522,6 +1597,77 @@ mod tests {
         });
         assert!(detect_new_models(DEFAULT_MODELS_TOML, &caps).is_empty());
         assert!(detect_removed_models(DEFAULT_MODELS_TOML, &caps).is_empty());
+    }
+
+    #[test]
+    fn driver_uses_confirmed_models_and_respects_quota_and_effort() {
+        let now = 1_800_000_000;
+        let caps = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]},
+            {"providerInstanceId":"antigravity","models":["gemini-4-neon"]}
+        ]});
+        for (stakes, effort) in [
+            (Stakes::Routine, "medium"),
+            (Stakes::High, "high"),
+            (Stakes::Critical, "xhigh"),
+        ] {
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &[], now).unwrap();
+            assert_eq!(d.model, "gpt-6.3-astra");
+            assert_eq!(d.options_json["reasoningEffort"], effort);
+        }
+        let spent = [make_quota("codex-weekly", 2., now + 86400, now)];
+        for (stakes, model) in [
+            (Stakes::High, "gemini-4-neon"),
+            (Stakes::Critical, "claude-fable-5-2"),
+        ] {
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent, now).unwrap();
+            assert_eq!(d.model, model);
+        }
+        let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
+            "models":[{"id":"gpt-6.2-astra", "efforts":["medium"]}]}]});
+        let d = select_driver(
+            DEFAULT_MODELS_TOML,
+            Stakes::Critical,
+            10,
+            &partial,
+            &[],
+            now,
+        )
+        .unwrap();
+        assert_eq!(d.model, "gpt-6.2-astra");
+        assert_eq!(d.effort_value, "medium");
+        assert!(d.effort_capped);
+        assert!(
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 900_000, &caps, &[], now).is_err()
+        );
+        assert!(
+            select_route(
+                DEFAULT_MODELS_TOML,
+                &base_req("driver"),
+                None,
+                &[],
+                &HashMap::new(),
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn astra_persistent_is_opt_in() {
+        let mut req = base_req("design");
+        req.attempt = usize::MAX;
+        let pick = |req: &RouteRequest| {
+            select_route(DEFAULT_MODELS_TOML, req, None, &[], &HashMap::new(), 0).unwrap()
+        };
+        assert_eq!(pick(&req).effort_value, "ultra");
+        req.override_model = Some("gpt-6.3-astra".into());
+        req.override_reason = Some("explicit test".into());
+        req.override_effort = Some("top".into());
+        assert_eq!(pick(&req).effort_value, "ultra");
+        req.override_effort = Some("persistent".into());
+        assert_eq!(pick(&req).effort_value, "persistent");
     }
 
     #[test]

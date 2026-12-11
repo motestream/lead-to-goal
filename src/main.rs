@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod common;
+pub mod catalog;
 pub mod db;
 pub mod doctor;
 pub mod git;
@@ -32,6 +33,8 @@ const USAGE: &str = "usage: ltg <command>
   quota set <pool> <rem_pct> <reset_iso> [--cwd <dir>]
   wt gc [--cwd <dir>] [--apply]
   doctor [--since-ack] [--ack] [--json]
+  models check
+  models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
   report --summary <text> [--kind bug|ux|routing] [--cwd <dir>]
   orca capabilities [--json]
   self-install [--from <path>]
@@ -407,6 +410,23 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     json!({}),
                 )?;
                 pretty(&json!({"ok": true, "issue_id": id}))
+            })())
+        }
+        "models" if rest == ["check"] => {
+            report(common::ltg_home_dir().and_then(|home| pretty(&catalog::check(&home)?)))
+        }
+        "models" if rest.first().is_some_and(|s| s == "refresh") => {
+            let o = opts(&rest[1..], &["--host","--cwd"], &[], 0)?;
+            let host = o.get("--host").ok_or("models refresh requires --host t3|orca")?;
+            report((|| {
+                let host = orca::HostKind::parse(host)?;
+                let caps = match host {
+                    orca::HostKind::T3 => serde_json::from_reader(std::io::stdin().lock())?,
+                    orca::HostKind::Orca => orca::find_orca_exe().as_deref()
+                        .and_then(orca::collect_orca_capabilities)
+                        .ok_or_else(|| LtgError::new("orca_unreachable","No live Orca inventory"))?,
+                };
+                pretty(&mcp::refresh_models(&cwd_of(&o)?,host,&caps)?)
             })())
         }
         "orca" => {

@@ -45,6 +45,8 @@ fn mcp_round_trip(home: &Path, requests: &[Value]) -> Vec<Value> {
         .arg("mcp")
         .env("LTG_HOME", home)
         .env("LTG_T3_STATE_DB", home.join("no-statev2.sqlite"))
+        .env("LTG_ORCA_EXE", bin())
+        .env("LTG_DISABLE_WEBHOOK", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -97,6 +99,78 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn driver_refresh_and_cross_host_handoffs() {
+    let tmp = TempDir::new("driver");
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    let call = |name: &str, mut args: Value| {
+        args["cwd"] = json!(cwd);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        tool_json(&mcp_round_trip(&home, &[request])[0])
+    };
+    call("ltg_init", json!({"goal":"driver","rules":"preserve data"}));
+    let wake = |args| call("ltg_wake", args);
+    let caps = json!({"providers":[{"providerInstanceId":"codex","models":["gpt-6.3-astra","gpt-6.2-sol"]}]});
+    assert_eq!(wake(json!({"host":"t3"}))["driver"]["action"], "refresh");
+    let w = wake(json!({"host":"t3","driver_mode":"strategy","capabilities_json":caps}));
+    assert_eq!(w["catalog_changed"], true);
+    assert_eq!(
+        w["driver"]["t3_thread_configure"]["modelSelection"],
+        json!({"instanceId":"codex","model":"gpt-6.3-astra","options":{"reasoningEffort":"xhigh"}})
+    );
+    assert!(
+        w["driver"]["decision"]
+            .as_str()
+            .unwrap()
+            .contains("design/critical")
+    );
+    let same = wake(json!({"host":"t3","current_model":"gpt-6.3-astra","current_effort":"high"}));
+    assert_eq!(same["catalog_changed"], false);
+    assert_eq!(same["driver"]["action"], "keep");
+    let pinned = wake(json!({"host":"t3","current_model":"other","driver_pinned":true}));
+    assert_eq!(pinned["driver"]["action"], "pinned");
+    assert!(pinned["driver"]["t3_thread_configure"].is_null());
+    let orca = wake(
+        json!({"host":"orca","current_model":"other","capabilities_json":
+        {"providers":[{"providerInstanceId":"claude","models":["claude-fable-5-2"]}]}}),
+    );
+    assert_eq!(orca["driver"]["action"], "handoff");
+    let cmd = orca["roll_command"]["command_ps1"].as_str().unwrap();
+    assert!(cmd.contains("'--model' 'claude-fable-5-2'") && cmd.contains("'--effort' 'high'"));
+    assert_eq!(
+        wake(json!({"host":"t3"}))["driver"]["model"],
+        "gpt-6.3-astra"
+    );
+    fs::write(
+        home.join("model-manifest.json"),
+        r#"{"manifest":{"currentModels":{"codex":["new"]}}}"#,
+    )
+    .unwrap();
+    assert_eq!(wake(json!({"host":"t3"}))["refresh_capabilities"], true);
+    wake(json!({"host":"t3","capabilities_json":caps}));
+    let models = home.join("models.toml");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(models)
+        .unwrap()
+        .write_all(b"\n# revision\n")
+        .unwrap();
+    let changed = wake(json!({"host":"t3"}));
+    assert_eq!(changed["refresh_capabilities"], true);
+    assert_eq!(changed["catalog_changed"], true);
+    let updated = wake(json!({"host":"t3","capabilities_json":caps}));
+    call(
+        "ltg_dispatch",
+        json!({"host":"t3","epoch":updated["epoch"],"generation":updated["generation"],
+        "kind":"design","stakes":"critical","stakes_reason":"decision","title":"plan","objective":"choose"}),
+    );
+    let busy = wake(json!({"host":"t3","driver_mode":"routine"}));
+    assert_eq!(busy["driver"]["action"], "defer");
+    assert!(busy["driver"]["t3_thread_configure"].is_null());
 }
 
 #[test]

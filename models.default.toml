@@ -213,6 +213,17 @@ price = [2.00, 10.00, 0.05]
 tags = []
 
 [[models]]
+id = "gpt-6.3-astra"
+provider_instance = "codex"
+underlying_vendor = "openai"
+quota_pools = ["codex-weekly"]
+effort_key = "reasoningEffort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+max_ctx = 1050000
+price = [8.00, 40.00, 0.05]
+tags = ["vision", "science", "security", "video"]
+
+[[models]]
 id = "gpt-6.2-astra"
 provider_instance = "codex"
 underlying_vendor = "openai"
@@ -306,6 +317,12 @@ max_ctx = 1000000
 price = [4.00, 20.00, 0.05]
 tags = ["vision"]
 
+# Main session only. Critical adds one effort step. Never rotate the driver on worker counts.
+[driver]
+rung1 = ["gpt-6.3-astra@medium", "gemini-4-neon@medium", "claude-opus-5-5@medium", "gpt-6.2-astra@medium"]
+rung2 = ["gpt-6.3-astra@high", "gemini-4-neon@high", "claude-fable-5-2@high", "gpt-6.2-astra@high", "claude-opus-5-5@high"]
+rung3 = ["gpt-6.3-astra@high", "claude-fable-5-2@high", "gemini-4-neon@high", "gpt-6.2-astra@high", "claude-opus-5-5@high"]
+
 # Ordered fitness ladders (exact 7 verb kinds: read, run, edit, experiment, view, review, design).
 # Within each rung, left-to-right order is fitness priority; "|" denotes equal-priority peers
 # rotated by 24h usage count in the project. Cost tier is governed by rung; pool health gates spill.
@@ -336,7 +353,7 @@ rung2 = [
     "gemini-4-hydrogen@medium | claude-sonnet-5-5@medium",
 ]
 rung3 = [
-    "gemini-4-neon@high",
+    "gpt-6.3-astra@high | gemini-4-neon@high",
     "claude-opus-5-5@high | gpt-6.2-sol@high",
 ]
 
@@ -350,8 +367,8 @@ rung2 = [
     "claude-opus-5-5@xhigh | gpt-6.2-sol@high",
 ]
 rung3 = [
-    "claude-fable-5-2@high | gemini-4-neon@high",
-    "gpt-6.2-astra@high",
+    "gpt-6.3-astra@high | claude-fable-5-2@high",
+    "gemini-4-neon@high | gpt-6.2-astra@high",
 ]
 
 [ladders.experiment]
@@ -365,8 +382,8 @@ rung2 = [
     "gpt-6.2-sol@high | claude-opus-5-5@high",
 ]
 rung3 = [
-    "claude-fable-5-2@high | gpt-6.2-astra@high",
-    "gemini-4-neon@xhigh",
+    "gpt-6.3-astra@high",
+    "claude-fable-5-2@high | gemini-4-neon@xhigh | gpt-6.2-astra@high",
 ]
 
 [ladders.view]
@@ -379,7 +396,8 @@ rung2 = [
     "gemini-4-carbon@high | gpt-6.1-terra@high",
 ]
 rung3 = [
-    "claude-fable-5-2@high | gpt-6.2-astra@high",
+    "claude-fable-5-2@high | gpt-6.3-astra@high",
+    "gpt-6.2-astra@high",
     "gemini-4-neon@xhigh",
     "gemini-4-carbon@high",
 ]
@@ -394,7 +412,8 @@ rung2 = [
     "gpt-6.2-sol@high | claude-opus-5-5@xhigh",
 ]
 rung3 = [
-    "gemini-4-neon@xhigh | gpt-6.2-astra@high | claude-fable-5-2@high",
+    "gemini-4-neon@xhigh | gpt-6.3-astra@high | claude-fable-5-2@high",
+    "gpt-6.2-astra@high",
 ]
 
 [ladders.design]
@@ -404,8 +423,11 @@ rung1 = [
 ]
 rung2 = [
     "gemini-4-neon@high",
-    "claude-opus-5-5@high | gpt-6.2-astra@medium",
+    "claude-opus-5-5@high | gpt-6.3-astra@medium",
+    "gpt-6.2-astra@medium",
 ]
 rung3 = [
-    "claude-fable-5-2@high | gemini-4-neon@xhigh | gpt-6.2-astra@high",
+    "gpt-6.3-astra@high",
+    "claude-fable-5-2@high | gemini-4-neon@xhigh",
+    "gpt-6.2-astra@high",
 ]

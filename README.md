@@ -118,6 +118,9 @@ ltg close <attempt_id> --status done|failed|waiting --summary "..."
 ltg wt gc [--cwd <dir>] [--apply]           # Garbage-collect pending worktrees
 ltg quota set <pool> <rem_pct> <reset_iso>  # Update non-secret quota snapshot
 ltg doctor [--since-ack] [--ack] [--json]   # Inspect harness health & catalog drift
+ltg models check                           # Check T3 manifest & live Orca, notify on changes
+ltg models refresh --cwd <dir> --host t3   # Read live capabilities JSON from stdin
+ltg models refresh --cwd <dir> --host orca # Update Orca inventory without a driver turn
 ltg orca capabilities [--json]              # Inspect live Orca installed models
 ltg install / uninstall [--harness claude]  # Manage global Claude Code hook
 ltg self-install [--from <path>]            # Atomic binary upgrade
@@ -126,6 +129,8 @@ ltg self-install [--from <path>]            # Atomic binary upgrade
 ---
 
 ## Routing Overview (`models.toml`, `schema = 3`)
+
+The main session has a separate optional `[driver]` policy. Pass `driver_mode` to `ltg_wake` for routine coordination, normal work (`standard`), or `strategy`. The driver applies the returned host settings at a safe turn boundary and owns the final decision. Use `driver_pinned=true` to keep an explicit user choice. See [routing, updates and benchmark evidence](docs/routing-and-economics.md).
 
 - **7 verb kinds:**
   - `read` (`shared`): search, summarize, triage logs at any context size

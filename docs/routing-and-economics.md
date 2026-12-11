@@ -38,11 +38,43 @@ Cost tier is governed by **which rung** a model sits in, not by sorting cheapest
 3. **Specialty tags (`need`):** Optional closed-vocabulary soft preference (`cua`, `vision`, `science`, `security`, `video`) that promotes matching specialists inside the rung.
 4. **Sort key:** `(reserve, need_miss, tight, rung_group_index, uses_24h, peer_index, instance_index)`. Equal-priority peers (`a@eff | b@eff`) rotate cleanly via `uses_24h`.
 
-## 4. Model Catalog Recalibration Protocol (§7)
+## 4. Main session and decision ownership
+
+The optional top-level `[driver]` uses the same provider, quota, context and live effort checks as workers. It requires a confirmed live model ID, even on a partial list. Worker rotation cannot churn the driver. Omitting the section leaves the current driver in place.
+
+| Wake input | Main work | First choice | Other pools in order |
+| --- | --- | --- | --- |
+| `routine` | Report known results, reconcile queues | Astra 6.3 medium | Neon medium, Opus 5.5 medium |
+| `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Astra 6.3 high | Neon high, Fable 5.2 high |
+| `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Astra 6.3 xhigh | Fable 5.2 xhigh, Neon xhigh |
+
+When Astra 6.3 is absent, Astra 6.2 remains an alternative. A stagnation flag or an open top-rung design also selects strategy. Quota inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
+
+The driver owns the final decision. It should request a `design` worker with `stakes=critical` and a concrete reason before settling a long plan, pivot, major evaluation change or contested decision. Exclude the **actual author's** underlying vendor to get an independent alternative when available. Compare assumptions, disconfirming evidence and cost of reversal. Save the choice, next measurable gate and trigger for reopening in `ltg_settle(action="frontier")`. Use `review` for independent verification of a concrete claim. Small, reversible sequencing stays with the driver.
+
+Supply `current_model` and `current_effort` at wake. Respect explicit user choices with `driver_pinned=true`. Reserved or running work defers changes. After it drains, wake again.
+
+- T3 drivers compare and apply the returned `driver.t3_thread_configure` arguments to their own thread for the next turn. Verify the host response. Only use a fresh context when a roll is needed.
+- Orca drivers use `roll_command` from the project root on `handoff` or `ROLL_NOW`. Confirm delivery, then stop the old session. Ordinary effort changes wait for a roll. OpenCode launches omit unsupported effort flags.
+- A wake is a recommendation and host action payload. The driver calls the host tool. Never assume a running turn changed model. If a host refuses or lacks the tool, retain the current session and report the limitation.
+
+## 5. Keeping the catalog current
+
+Every wake checks a per-project, per-host catalog revision. On T3, refresh `capabilities_json` on a fresh session, a changed catalog or T3 manifest, or after 30 minutes. Honor host limits on capability calls. Orca queries its installed agents on wake. A dispatch returns the revision and refresh flag too. A stale inventory suppresses driver switches and removal reports. `ltg doctor` shows inventory freshness separately from unresolved issues.
+
+For idle monitoring, optionally schedule `ltg models check` under your own account every five minutes. It compares the local T3 manifest's current model list with the previous observation and checks Orca for live additions/removals. The first T3 check establishes a baseline. A null host is unavailable. Changes produce a deduplicated local issue and use the existing maintenance webhook if configured. This command never starts a driver. The manifest is a hint only. Confirm actual capabilities before changing the catalog. Reports can lag host inventory updates or an offline PC.
+
+Use `ltg models refresh --cwd <repo> --host t3` with the host's capabilities on stdin, or `--host orca` for live discovery, to update one trusted inventory without advancing its driver. `self-install` updates an unmodified bundled catalog, backing up the prior contents as `models.toml.previous`. Merge changes to a custom catalog manually. Existing MCP processes read the shared file for each dispatch. Reconnect those processes to pick up new binary behavior.
+
+## 6. Calibration evidence
+
+See the [December 2026 driver comparison](driver-benchmarks.md). Automatic effort escalation stops before `persistent`. That host-specific setting requires an explicit override and reason.
+
+## 7. Model Catalog Recalibration Protocol
 
 When live capabilities report genuinely new or removed models, recalibrate `models.default.toml` deterministically rather than by intuition:
 
 1. **Multi-benchmark evidence (>= 15 credible independent suites + effort-matched sweeps):** Gather official pricing `price = [p_in, p_out, r_cache]`, `max_ctx`, `allowed_efforts`, and independent benchmarks across coding (`FrontierCode 2.0` by effort, `Terminal-Bench 4.1`, `FrontierSWE v2`, `CursorBench 4.1`, `Bug Hunt Bench`, `CWE-bench v2`), reasoning/science (`AA Intelligence Index`, `HLE-Diamond`, `Terminal-Bench-Science`, `FrontierMath v2`, `ARC-AGI`), visual/GUI (`OSWorld 2.1`, `MMMU-Pro`, `Chartography`), and extraction/honesty (`ParseBench-2`, `ExtractBench`, `AA-LCR`, `AA-Omniscience` hallucination rate). Never let a single one-sided/missing-cell benchmark overturn head-to-head evidence.
 2. **Effective cost:** `c_eff(effort) = (0.05 + 0.95 * r_cache) * p_in + rho(effort) * p_out` (`rho = 0.02` low/med, `0.06` high, `0.10` xhigh, `0.15` max+).
 3. **Pareto hygiene:** Within the same underlying vendor, do not place a strictly dominated higher-cost model ahead of a stronger cheaper model sharing the same quota pool. Use wildcard patterns in `[[ignored_models]]` (e.g., `opencode/*-free`) for excluded free/legacy tiers.
-4. **Verify:** Run `cargo test --quiet` and `cargo clippy --all-targets -- -D warnings`, then sync `%LOCALAPPDATA%\ltg\models.toml`.
+4. **Verify** all seven worker kinds and the separate driver policy. Run `cargo test --quiet` and `cargo clippy --all-targets -- -D warnings`. Build and run the new binary's `self-install`, then check the deployed revision and inventories. Preserve local customizations.
