@@ -1625,7 +1625,7 @@ mod tests {
             assert_eq!(d.model, model);
         }
         let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
-            "models":[{"id":"gpt-6.2-astra", "efforts":["medium"]}]}]});
+            "models":[{"id":"gpt-6.3-astra", "efforts":["medium"]}]}]});
         let d = select_driver(
             DEFAULT_MODELS_TOML,
             Stakes::Critical,
@@ -1635,7 +1635,7 @@ mod tests {
             now,
         )
         .unwrap();
-        assert_eq!(d.model, "gpt-6.2-astra");
+        assert_eq!(d.model, "gpt-6.3-astra");
         assert_eq!(d.effort_value, "medium");
         assert!(d.effort_capped);
         assert!(
@@ -1652,6 +1652,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn retired_astra_is_ignored_and_cannot_be_selected() {
+        let caps = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.2-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]}
+        ]});
+        assert!(detect_new_models(DEFAULT_MODELS_TOML, &caps).is_empty());
+        let driver = select_driver(DEFAULT_MODELS_TOML, Stakes::Critical, 0, &caps, &[], 0).unwrap();
+        assert_eq!(driver.model, "claude-fable-5-2");
+        let mut req = base_req("design");
+        req.override_model = Some("gpt-6.2-astra".into());
+        req.override_reason = Some("test legacy override".into());
+        let err = select_route(DEFAULT_MODELS_TOML, &req, Some(&caps), &[], &HashMap::new(), 0)
+            .unwrap_err();
+        assert_eq!(err.code, "unknown_model");
     }
 
     #[test]

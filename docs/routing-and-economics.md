@@ -48,7 +48,7 @@ The optional top-level `[driver]` uses the same provider, quota, context and liv
 | `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Astra 6.3 high | Neon high, Fable 5.2 high |
 | `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Astra 6.3 xhigh | Fable 5.2 xhigh, Neon xhigh |
 
-When Astra 6.3 is absent, Astra 6.2 remains an alternative. A stagnation flag or an open top-rung design also selects strategy. Quota inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
+If Astra 6.3 is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag or an open top-rung design also selects strategy. Quota inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
 
 The driver owns the final decision. It should request a `design` worker with `stakes=critical` and a concrete reason before settling a long plan, pivot, major evaluation change or contested decision. Exclude the **actual author's** underlying vendor to get an independent alternative when available. Compare assumptions, disconfirming evidence and cost of reversal. Save the choice, next measurable gate and trigger for reopening in `ltg_settle(action="frontier")`. Use `review` for independent verification of a concrete claim. Small, reversible sequencing stays with the driver.
 
