@@ -1,0 +1,411 @@
+schema = 3
+
+# Pool window durations (days) for pace-headroom calculation.
+[pools.claude-weekly]
+window_days = 7
+
+[pools.claude-fable-weekly]
+window_days = 7
+
+[pools.codex-weekly]
+window_days = 7
+
+[pools.gemini-weekly]
+window_days = 7
+
+[pools.google-ai-plan-monthly]
+window_days = 30
+
+# Models intentionally excluded from routing so `NEW_MODELS` auto-detection
+# only flags genuinely new models released on T3 Code.
+# (gemini-4-carbon is active in [[models]] and ladders.)
+[[ignored_models]]
+provider_instance = "antigravity"
+model = "claude-opus-5-5"
+reason = "third-party mirror of claudeAgent"
+
+[[ignored_models]]
+provider_instance = "antigravity"
+model = "claude-sonnet-5-5"
+reason = "third-party mirror of claudeAgent"
+
+[[ignored_models]]
+provider_instance = "antigravity"
+model = "gemini-pro-orchestrator-neon"
+reason = "internal orchestrator alias"
+
+[[ignored_models]]
+provider_instance = "antigravity"
+model = "gemini-pro-orchestrator"
+reason = "internal orchestrator alias"
+
+[[ignored_models]]
+provider_instance = "antigravity"
+model = "gemini-pro-orchestrator-argon"
+reason = "internal orchestrator alias"
+
+[[ignored_models]]
+provider_instance = "codex"
+model = "gpt-6.1-sol"
+reason = "superseded by gpt-6.2-sol"
+
+[[ignored_models]]
+provider_instance = "codex"
+model = "gpt-6-sol"
+reason = "superseded by gpt-6.2-sol"
+
+[[ignored_models]]
+provider_instance = "codex"
+model = "gpt-6-astra"
+reason = "superseded by gpt-6.2-astra"
+
+[[ignored_models]]
+provider_instance = "codex"
+model = "gpt-5.6-luna"
+reason = "superseded by gpt-6-luna"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-fable-5-1"
+reason = "superseded by claude-fable-5-2"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-fable-5"
+reason = "superseded by claude-fable-5-2"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-opus-5"
+reason = "superseded by claude-opus-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-opus-4-8"
+reason = "superseded by claude-opus-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-opus-4-7"
+reason = "superseded by claude-opus-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-opus-4-6"
+reason = "superseded by claude-opus-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-opus-4-5"
+reason = "superseded by claude-opus-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-sonnet-5"
+reason = "superseded by claude-sonnet-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-sonnet-4-6"
+reason = "superseded by claude-sonnet-5-5"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-haiku-4-5*"
+reason = "superseded by claude-haiku-5-5"
+
+[[ignored_models]]
+provider_instance = "opencode"
+model = "google-ai-plan/gemini-flash-lite-latest"
+reason = "floating alias of google-ai-plan/gemini-3.5-flash-lite"
+
+[[ignored_models]]
+provider_instance = "opencode"
+model = "opencode/big-pickle"
+reason = "opencode free/stealth tier (unverified benchmarks, server-side prompt logging, no effort control)"
+
+[[ignored_models]]
+provider_instance = "opencode"
+model = "opencode/*-free"
+reason = "opencode free tier (server-side prompt logging for training, unstable free rate limits)"
+
+# 4-identity routing catalog: (underlying_vendor, provider_instance, model, quota_pools).
+# price = [p_in, p_out, r_cache] (USD per 1M tokens, official list prices as of Dec 2026).
+# Order in [[models]] determines provider preference when a logical_id has multiple endpoints
+# (e.g. antigravity primary -> opencode google-ai-plan monthly spillover).
+
+[[models]]
+id = "claude-haiku-5-5"
+provider_instance = "claudeAgent"
+underlying_vendor = "anthropic"
+quota_pools = ["claude-weekly"]
+effort_key = "effort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+max_ctx = 1000000
+route_ctx_cap = 100000
+price = [0.10, 0.50, 0.10]
+tags = []
+
+[[models]]
+id = "claude-sonnet-5-5"
+provider_instance = "claudeAgent"
+underlying_vendor = "anthropic"
+quota_pools = ["claude-weekly"]
+effort_key = "effort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+max_ctx = 1000000
+price = [2.00, 10.00, 0.05]
+tags = ["cua"]
+
+[[models]]
+id = "claude-opus-5-5"
+provider_instance = "claudeAgent"
+underlying_vendor = "anthropic"
+quota_pools = ["claude-weekly"]
+effort_key = "effort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+max_ctx = 1000000
+price = [4.00, 20.00, 0.05]
+tags = ["cua"]
+
+[[models]]
+id = "claude-fable-5-2"
+provider_instance = "claudeAgent"
+underlying_vendor = "anthropic"
+quota_pools = ["claude-weekly", "claude-fable-weekly"]
+effort_key = "effort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+max_ctx = 1000000
+price = [8.00, 40.00, 0.025]
+tags = ["cua", "vision", "science", "security"]
+
+[[models]]
+id = "gpt-6-luna"
+provider_instance = "codex"
+underlying_vendor = "openai"
+quota_pools = ["codex-weekly"]
+effort_key = "reasoningEffort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max"]
+max_ctx = 1050000
+price = [0.10, 0.50, 0.10]
+tags = []
+
+[[models]]
+id = "gpt-6.1-terra"
+provider_instance = "codex"
+underlying_vendor = "openai"
+quota_pools = ["codex-weekly"]
+effort_key = "reasoningEffort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+max_ctx = 1050000
+price = [1.00, 5.00, 0.05]
+tags = []
+
+[[models]]
+id = "gpt-6.2-sol"
+provider_instance = "codex"
+underlying_vendor = "openai"
+quota_pools = ["codex-weekly"]
+effort_key = "reasoningEffort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+max_ctx = 1050000
+price = [2.00, 10.00, 0.05]
+tags = []
+
+[[models]]
+id = "gpt-6.2-astra"
+provider_instance = "codex"
+underlying_vendor = "openai"
+quota_pools = ["codex-weekly"]
+effort_key = "reasoningEffort"
+allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+max_ctx = 1050000
+price = [8.00, 40.00, 0.05]
+tags = ["vision", "science", "security"]
+
+[[models]]
+id = "gemini-4-hydrogen"
+provider_instance = "antigravity"
+underlying_vendor = "google"
+quota_pools = ["gemini-weekly"]
+effort_key = "thought_level"
+allowed_efforts = ["low", "medium", "high", "xhigh"]
+max_ctx = 1000000
+price = [1.50, 7.50, 0.05]
+tags = ["video"]
+
+[[models]]
+id = "gemini-4-neon"
+provider_instance = "antigravity"
+underlying_vendor = "google"
+quota_pools = ["gemini-weekly"]
+effort_key = "thought_level"
+allowed_efforts = ["low", "medium", "high", "xhigh"]
+max_ctx = 1000000
+price = [3.00, 15.00, 0.05]
+tags = ["science", "security", "video"]
+
+[[models]]
+id = "gemini-4-carbon"
+provider_instance = "antigravity"
+underlying_vendor = "google"
+quota_pools = ["gemini-weekly"]
+effort_key = "thought_level"
+allowed_efforts = ["low", "medium", "high"]
+max_ctx = 1000000
+price = [4.00, 20.00, 0.05]
+tags = ["vision"]
+
+# Google AI Ultra third-party coding agent endpoints via OpenCode (separate 30-day pool).
+# underlying_vendor remains "google" (never independent from antigravity for review/fanout).
+[[models]]
+id = "google-ai-plan/gemini-3.5-flash-lite"
+logical_id = "gemini-3.5-flash-lite"
+provider_instance = "opencode"
+underlying_vendor = "google"
+quota_pools = ["google-ai-plan-monthly"]
+effort_key = "variant"
+allowed_efforts = ["minimal", "low", "medium", "high"]
+max_ctx = 1000000
+price = [0.30, 2.50, 0.10]
+tags = []
+
+[[models]]
+id = "google-ai-plan/gemini-4-hydrogen"
+logical_id = "gemini-4-hydrogen"
+provider_instance = "opencode"
+underlying_vendor = "google"
+quota_pools = ["google-ai-plan-monthly"]
+effort_key = "variant"
+allowed_efforts = ["low", "medium", "high", "xhigh"]
+max_ctx = 1000000
+price = [1.50, 7.50, 0.05]
+tags = ["video"]
+
+[[models]]
+id = "google-ai-plan/gemini-4-neon"
+logical_id = "gemini-4-neon"
+provider_instance = "opencode"
+underlying_vendor = "google"
+quota_pools = ["google-ai-plan-monthly"]
+effort_key = "variant"
+allowed_efforts = ["low", "medium", "high", "xhigh"]
+max_ctx = 1000000
+price = [3.00, 15.00, 0.05]
+tags = ["science", "security", "video"]
+
+[[models]]
+id = "google-ai-plan/gemini-4-carbon"
+logical_id = "gemini-4-carbon"
+provider_instance = "opencode"
+underlying_vendor = "google"
+quota_pools = ["google-ai-plan-monthly"]
+effort_key = "variant"
+allowed_efforts = ["low", "medium", "high"]
+max_ctx = 1000000
+price = [4.00, 20.00, 0.05]
+tags = ["vision"]
+
+# Ordered fitness ladders (exact 7 verb kinds: read, run, edit, experiment, view, review, design).
+# Within each rung, left-to-right order is fitness priority; "|" denotes equal-priority peers
+# rotated by 24h usage count in the project. Cost tier is governed by rung; pool health gates spill.
+# stakes = routine -> R1, high -> R2, critical -> R3 +1 effort step (with upward escalation on gate fail).
+
+[ladders.read]
+rung1 = [
+    "claude-haiku-5-5@low",
+    "gpt-6-luna@low",
+    "gemini-3.5-flash-lite@low",
+]
+rung2 = [
+    "gemini-4-hydrogen@medium | gpt-6.1-terra@medium",
+    "claude-sonnet-5-5@medium",
+]
+rung3 = [
+    "gemini-4-neon@medium | claude-opus-5-5@medium",
+    "gpt-6.2-sol@medium",
+]
+
+[ladders.run]
+rung1 = [
+    "gemini-4-hydrogen@low | gpt-6.1-terra@low",
+    "claude-haiku-5-5@low",
+]
+rung2 = [
+    "gpt-6.2-sol@medium",
+    "gemini-4-hydrogen@medium | claude-sonnet-5-5@medium",
+]
+rung3 = [
+    "gemini-4-neon@high",
+    "claude-opus-5-5@high | gpt-6.2-sol@high",
+]
+
+[ladders.edit]
+rung1 = [
+    "gpt-6.2-sol@medium",
+    "gemini-4-hydrogen@medium | claude-sonnet-5-5@high",
+]
+rung2 = [
+    "gemini-4-neon@high",
+    "claude-opus-5-5@xhigh | gpt-6.2-sol@high",
+]
+rung3 = [
+    "claude-fable-5-2@high | gemini-4-neon@high",
+    "gpt-6.2-astra@high",
+]
+
+[ladders.experiment]
+rung1 = [
+    "gpt-6.2-sol@medium",
+    "gpt-6.1-terra@medium | gemini-4-hydrogen@medium",
+    "claude-sonnet-5-5@high",
+]
+rung2 = [
+    "gemini-4-neon@high",
+    "gpt-6.2-sol@high | claude-opus-5-5@high",
+]
+rung3 = [
+    "claude-fable-5-2@high | gpt-6.2-astra@high",
+    "gemini-4-neon@xhigh",
+]
+
+[ladders.view]
+rung1 = [
+    "gpt-6.1-terra@medium",
+    "claude-sonnet-5-5@medium | gemini-4-hydrogen@medium",
+]
+rung2 = [
+    "claude-opus-5-5@high | gemini-4-neon@high",
+    "gemini-4-carbon@high | gpt-6.1-terra@high",
+]
+rung3 = [
+    "claude-fable-5-2@high | gpt-6.2-astra@high",
+    "gemini-4-neon@xhigh",
+    "gemini-4-carbon@high",
+]
+
+[ladders.review]
+rung1 = [
+    "gpt-6.2-sol@medium | gemini-4-hydrogen@medium",
+    "claude-sonnet-5-5@high",
+]
+rung2 = [
+    "gemini-4-neon@high",
+    "gpt-6.2-sol@high | claude-opus-5-5@xhigh",
+]
+rung3 = [
+    "gemini-4-neon@xhigh | gpt-6.2-astra@high | claude-fable-5-2@high",
+]
+
+[ladders.design]
+rung1 = [
+    "gpt-6.2-sol@high | gemini-4-neon@medium",
+    "claude-opus-5-5@medium",
+]
+rung2 = [
+    "gemini-4-neon@high",
+    "claude-opus-5-5@high | gpt-6.2-astra@medium",
+]
+rung3 = [
+    "claude-fable-5-2@high | gemini-4-neon@xhigh | gpt-6.2-astra@high",
+]

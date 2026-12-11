@@ -1,0 +1,49 @@
+[package]
+name = "ltg"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/motestream/lead-to-goal"
+homepage = "https://github.com/motestream/lead-to-goal"
+description = "Lead-to-Goal (ltg) — single-binary Rust autonomous development harness for T3 Code and Orca"
+keywords = ["ai", "agent", "mcp", "orchestration", "rust"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "ltg"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+globset = "0.4"
+regex = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

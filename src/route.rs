@@ -1,0 +1,1617 @@
+use crate::common::{
+    DEFAULT_MODELS_TOML, LtgError, LtgResult, QuotaEntry, parse_iso_to_epoch_secs,
+};
+use crate::win::atomic_write_bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const STALE_QUOTA_SECS: u64 = 6 * 3600;
+const SECS_PER_DAY: f64 = 86_400.0;
+const EXPECTED_SCHEMA: u32 = 3;
+
+/// Exact supported task kinds: `(kind, role, default_isolation)`.
+/// Clean-break v3 taxonomy — no legacy aliases.
+pub const KINDS: &[(&str, &str, &str)] = &[
+    ("read", "research", "shared"),
+    ("run", "implementation", "shared"),
+    ("edit", "implementation", "worktree"),
+    ("experiment", "implementation", "worktree"),
+    ("view", "research", "shared"),
+    ("review", "review", "shared"),
+    ("design", "design", "shared"),
+];
+
+pub const VALID_NEEDS: &[&str] = &["cua", "vision", "science", "security", "video"];
+
+const KNOWN_EFFORTS: &[&str] = &[
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "ultrathink",
+    "top",
+];
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Stakes {
+    #[default]
+    Routine,
+    High,
+    Critical,
+}
+
+impl Stakes {
+    pub fn parse(s: &str) -> LtgResult<Self> {
+        match s {
+            "routine" => Ok(Self::Routine),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            _ => Err(LtgError::new(
+                "invalid_stakes",
+                format!("unknown stakes '{s}'; expected routine, high, or critical"),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Routine => "routine",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn base_level(self) -> usize {
+        match self {
+            Self::Routine => 1,
+            Self::High => 2,
+            Self::Critical => 4, // Rung 3 + 1 effort step (≈ xhigh) on attempt 0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub stakes: Stakes,
+    pub stakes_reason: Option<String>,
+    #[serde(default)]
+    pub attempt: usize,
+    pub est_ctx_tok: usize,
+    pub need: Option<String>,
+    #[serde(default)]
+    pub exclude_vendors: Vec<String>,
+    pub override_model: Option<String>,
+    pub override_provider: Option<String>,
+    pub override_effort: Option<String>,
+    pub override_reason: Option<String>,
+    pub requested_isolation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteDecision {
+    pub provider_instance: String,
+    pub underlying_vendor: String,
+    pub model: String,
+    pub effort_key: String,
+    pub effort_value: String,
+    pub effort_capped: bool,
+    pub options_json: Value,
+    pub quota_pools: Vec<String>,
+    pub isolation: String,
+    pub role: String,
+    pub stakes: Stakes,
+    pub level: usize,
+    pub rung: usize,
+    pub degraded: bool,
+    pub c_eff_est: f64,
+    pub is_override: bool,
+    pub override_reason: Option<String>,
+    pub quota_stale: bool,
+    pub rationale: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PoolSpec {
+    #[serde(default = "default_window_days")]
+    window_days: u64,
+}
+
+fn default_window_days() -> u64 {
+    7
+}
+
+#[derive(Debug, Deserialize)]
+struct IgnoredModel {
+    provider_instance: String,
+    model: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsCatalog {
+    schema: u32,
+    #[serde(default)]
+    pools: BTreeMap<String, PoolSpec>,
+    models: Vec<ModelSpec>,
+    ladders: BTreeMap<String, LadderSpec>,
+    #[serde(default)]
+    ignored_models: Vec<IgnoredModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelSpec {
+    id: String,
+    #[serde(default)]
+    logical_id: Option<String>,
+    provider_instance: String,
+    underlying_vendor: String,
+    #[serde(default)]
+    quota_pools: Vec<String>,
+    effort_key: String,
+    allowed_efforts: Vec<String>,
+    max_ctx: usize,
+    #[serde(default)]
+    route_ctx_cap: Option<usize>,
+    price: [f64; 3], // [p_in, p_out, r_cache]
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+impl ModelSpec {
+    fn key(&self) -> &str {
+        self.logical_id.as_deref().unwrap_or(&self.id)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LadderSpec {
+    #[serde(default)]
+    rung1: Vec<String>,
+    #[serde(default)]
+    rung2: Vec<String>,
+    #[serde(default)]
+    rung3: Vec<String>,
+}
+
+impl LadderSpec {
+    fn rung(&self, r: usize) -> &[String] {
+        match r {
+            1 => &self.rung1,
+            2 => &self.rung2,
+            _ => &self.rung3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PoolBand {
+    Ok = 0,
+    Tight = 1,
+    Reserve = 2,
+    Empty = 3,
+}
+
+impl PoolBand {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Tight => "tight",
+            Self::Reserve => "reserve",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+fn kind_spec(kind: &str) -> LtgResult<(&'static str, &'static str)> {
+    KINDS
+        .iter()
+        .find(|(k, _, _)| *k == kind)
+        .map(|(_, role, iso)| (*role, *iso))
+        .ok_or_else(|| {
+            let valid: Vec<&str> = KINDS.iter().map(|(k, _, _)| *k).collect();
+            LtgError::new(
+                "invalid_kind",
+                format!("unknown task kind '{kind}'; valid kinds: {}", valid.join(", ")),
+            )
+        })
+}
+
+fn parse_group(group: &str) -> LtgResult<Vec<(&str, &str)>> {
+    let mut peers = Vec::new();
+    for raw in group.split('|') {
+        let trimmed = raw.trim();
+        let (model, effort) = trimmed.split_once('@').ok_or_else(|| {
+            LtgError::new(
+                "invalid_catalog",
+                format!("ladder entry '{trimmed}' must be 'model@effort'"),
+            )
+        })?;
+        let model = model.trim();
+        let effort = effort.trim();
+        if model.is_empty() || effort.is_empty() {
+            return Err(LtgError::new(
+                "invalid_catalog",
+                format!("invalid ladder entry '{trimmed}'"),
+            ));
+        }
+        peers.push((model, effort));
+    }
+    if peers.is_empty() {
+        return Err(LtgError::new("invalid_catalog", "empty ladder peer group"));
+    }
+    Ok(peers)
+}
+
+fn load_catalog(models_toml: &str) -> LtgResult<ModelsCatalog> {
+    let catalog: ModelsCatalog = toml::from_str(models_toml)?;
+    if catalog.schema != EXPECTED_SCHEMA {
+        return Err(LtgError::new(
+            "invalid_catalog",
+            format!(
+                "models.toml schema {} is unsupported; expected schema {}",
+                catalog.schema, EXPECTED_SCHEMA
+            ),
+        ));
+    }
+    let expected_kinds: HashSet<&str> = KINDS.iter().map(|(k, _, _)| *k).collect();
+    let actual_kinds: HashSet<&str> = catalog.ladders.keys().map(String::as_str).collect();
+    if expected_kinds != actual_kinds {
+        return Err(LtgError::new(
+            "invalid_catalog",
+            format!(
+                "ladders keys {:?} must match exact v3 kinds {:?}",
+                actual_kinds, expected_kinds
+            ),
+        ));
+    }
+    for (kind, ladder) in &catalog.ladders {
+        for r in 1..=3 {
+            let groups = ladder.rung(r);
+            if groups.is_empty() {
+                return Err(LtgError::new(
+                    "invalid_catalog",
+                    format!("ladders.{kind}.rung{r} must not be empty"),
+                ));
+            }
+            let mut vendors = HashSet::new();
+            for group in groups {
+                for (logical, effort) in parse_group(group)? {
+                    let matching: Vec<&ModelSpec> = catalog
+                        .models
+                        .iter()
+                        .filter(|m| m.key() == logical || m.id == logical)
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(LtgError::new(
+                            "invalid_catalog",
+                            format!("ladders.{kind}.rung{r} references unknown model '{logical}'"),
+                        ));
+                    }
+                    for spec in matching {
+                        if !spec.allowed_efforts.iter().any(|e| e == effort) {
+                            return Err(LtgError::new(
+                                "invalid_catalog",
+                                format!(
+                                    "ladders.{kind}.rung{r} effort '{effort}' not allowed for {}:{}",
+                                    spec.provider_instance, spec.id
+                                ),
+                            ));
+                        }
+                        vendors.insert(spec.underlying_vendor.as_str());
+                    }
+                }
+            }
+            // Note: single-vendor user catalogs are allowed for OSS portability;
+            // the bundled models.default.toml is verified multi-vendor in tests.
+            let _ = vendors;
+        }
+    }
+    Ok(catalog)
+}
+
+pub fn ensure_models_toml(ltg_home: &Path) -> LtgResult<PathBuf> {
+    let path = ltg_home.join("models.toml");
+    if !path.exists() {
+        atomic_write_bytes(&path, DEFAULT_MODELS_TOML.as_bytes())?;
+        return Ok(path);
+    }
+    // Never silently overwrite a user's custom file on parse error; only auto-upgrade
+    // valid legacy schema (< EXPECTED_SCHEMA) after saving a recoverable backup.
+    let raw = std::fs::read_to_string(&path)?;
+    if let Ok(header) = toml::from_str::<toml::Value>(&raw)
+        && let Some(schema) = header.get("schema").and_then(|v| v.as_integer())
+        && schema < EXPECTED_SCHEMA as i64
+    {
+        let backup = ltg_home.join(format!("models.toml.v{schema}.bak"));
+        let _ = std::fs::copy(&path, &backup);
+        atomic_write_bytes(&path, DEFAULT_MODELS_TOML.as_bytes())?;
+    }
+    Ok(path)
+}
+
+pub fn pace_headroom(
+    remaining_pct: f64,
+    reset_epoch_secs: u64,
+    now_epoch_secs: u64,
+    window_days: u64,
+) -> f64 {
+    let window_secs = (window_days.max(1) as f64) * SECS_PER_DAY;
+    let rem_secs = reset_epoch_secs.saturating_sub(now_epoch_secs) as f64;
+    let f_rem = (rem_secs / window_secs).clamp(0.05, 1.0);
+    (remaining_pct.max(0.0) / 100.0) / f_rem
+}
+
+pub fn c_eff_for_effort(price: [f64; 3], effort: &str) -> f64 {
+    let [p_in, p_out, r_cache] = price;
+    let rho = match effort {
+        "minimal" | "low" | "medium" => 0.02,
+        "high" => 0.06,
+        "xhigh" => 0.10,
+        _ => 0.15, // max / ultra / ultrathink
+    };
+    (0.05 + 0.95 * r_cache) * p_in + rho * p_out
+}
+
+fn validate_effort_name(effort: &str) -> LtgResult<()> {
+    if KNOWN_EFFORTS.contains(&effort) {
+        Ok(())
+    } else {
+        Err(LtgError::new(
+            "invalid_effort",
+            format!("unknown effort '{effort}'"),
+        ))
+    }
+}
+
+fn resolve_effort_with_steps(
+    spec: &ModelSpec,
+    base_effort: &str,
+    effort_steps: usize,
+) -> LtgResult<(String, bool)> {
+    let base_idx = spec
+        .allowed_efforts
+        .iter()
+        .position(|e| e == base_effort)
+        .ok_or_else(|| {
+            LtgError::new(
+                "invalid_effort",
+                format!(
+                    "effort '{base_effort}' not allowed for {}:{}",
+                    spec.provider_instance, spec.id
+                ),
+            )
+        })?;
+    let target = base_idx + effort_steps;
+    let max_idx = spec.allowed_efforts.len() - 1;
+    let capped = target > max_idx;
+    Ok((spec.allowed_efforts[target.min(max_idx)].clone(), capped))
+}
+
+fn clamp_effort_to_allowed(
+    spec: &ModelSpec,
+    desired: &str,
+    allowed: &[String],
+) -> LtgResult<(String, bool)> {
+    if allowed.iter().any(|e| e == desired) {
+        return Ok((desired.to_string(), false));
+    }
+    let idx = KNOWN_EFFORTS
+        .iter()
+        .position(|&e| e == desired)
+        .unwrap_or(0);
+    for r in (0..=idx).rev() {
+        if let Some(found) = allowed.iter().find(|e| e.as_str() == KNOWN_EFFORTS[r]) {
+            return Ok((found.clone(), true));
+        }
+    }
+    if let Some(first) = allowed.first() {
+        return Ok((first.clone(), true));
+    }
+    Err(LtgError::new(
+        "invalid_effort",
+        format!(
+            "effort '{desired}' incompatible with {}:{}",
+            spec.provider_instance, spec.id
+        ),
+    ))
+}
+
+fn resolve_explicit_effort(
+    spec: &ModelSpec,
+    desired: &str,
+    allowed: &[String],
+) -> LtgResult<(String, bool)> {
+    validate_effort_name(desired)?;
+    if desired == "top" {
+        let top = allowed
+            .last()
+            .cloned()
+            .ok_or_else(|| LtgError::new("invalid_catalog", "model has empty allowed_efforts"))?;
+        return Ok((top, false));
+    }
+    clamp_effort_to_allowed(spec, desired, allowed)
+}
+
+fn is_provider_disabled(p: &Value) -> bool {
+    if p.get("canRunChildTask").and_then(|v| v.as_bool()) == Some(false)
+        || p.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+        || p.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    p.get("constraints")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.as_str().is_some_and(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    lower.contains("provider") && lower.contains("disabled")
+                })
+            })
+        })
+}
+
+struct LiveCapabilities {
+    available: HashSet<(String, String)>,
+    /// Providers whose snapshot explicitly reported `omittedModels > 0` (partial list).
+    partial_providers: HashSet<String>,
+    /// Per-(provider_instance, model) live effort values advertised by the host
+    /// (Orca `models[].efforts` or T3 `models[].options[].values`).
+    model_efforts: HashMap<(String, String), Vec<String>>,
+}
+
+impl LiveCapabilities {
+    fn allows(&self, provider: &str, model: &str) -> bool {
+        self.available.contains(&(provider.to_string(), model.to_string()))
+            || self.partial_providers.contains(provider)
+    }
+
+    fn efforts_for(&self, provider: &str, model: &str) -> Option<&[String]> {
+        self.model_efforts
+            .get(&(provider.to_string(), model.to_string()))
+            .map(Vec::as_slice)
+            .filter(|v| !v.is_empty())
+    }
+}
+
+fn effective_allowed_efforts(spec: &ModelSpec, live: Option<&LiveCapabilities>) -> Vec<String> {
+    if let Some(live_efforts) = live.and_then(|l| l.efforts_for(&spec.provider_instance, &spec.id)) {
+        let filtered: Vec<String> = spec
+            .allowed_efforts
+            .iter()
+            .filter(|e| live_efforts.iter().any(|le| le == *e))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    spec.allowed_efforts.clone()
+}
+
+fn extract_model_efforts(m: &Value) -> Vec<String> {
+    if m.get("effortsKnown").and_then(Value::as_bool) == Some(false) {
+        return Vec::new();
+    }
+    fn push_unique(out: &mut Vec<String>, val: &str) {
+        if !val.is_empty() && !out.iter().any(|x| x == val) {
+            out.push(val.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(eff_arr) = m.get("efforts").and_then(Value::as_array) {
+        for item in eff_arr {
+            if let Some(val) = item
+                .as_str()
+                .or_else(|| item.get("value").and_then(Value::as_str))
+            {
+                push_unique(&mut out, val);
+            }
+        }
+        return out;
+    }
+    if let Some(opts) = m.get("options").and_then(Value::as_array) {
+        for opt in opts {
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+            if matches!(id, "effort" | "reasoningEffort" | "thought_level" | "variant")
+                && let Some(vals) = opt.get("values").and_then(Value::as_array)
+            {
+                for v in vals {
+                    if let Some(s) = v.as_str() {
+                        push_unique(&mut out, s);
+                    }
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rem = text;
+    if !parts[0].is_empty() {
+        let Some(rest) = rem.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rem = rest;
+    }
+    let last = *parts.last().unwrap_or(&"");
+    if !last.is_empty() {
+        let Some(rest) = rem.strip_suffix(last) else {
+            return false;
+        };
+        rem = rest;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(pos) = rem.find(mid) else {
+            return false;
+        };
+        rem = &rem[pos + mid.len()..];
+    }
+    true
+}
+
+fn extract_live_capabilities(val: &Value) -> Option<LiveCapabilities> {
+    let mut available = HashSet::new();
+    let mut partial_providers = HashSet::new();
+    let mut model_efforts = HashMap::new();
+    let providers = val
+        .get("providers")
+        .or_else(|| val.pointer("/result/providers"))
+        .and_then(|v| v.as_array());
+    if let Some(arr) = providers {
+        for p in arr {
+            if is_provider_disabled(p) {
+                continue;
+            }
+            let pid = p
+                .get("providerInstanceId")
+                .or_else(|| p.get("instanceId"))
+                .or_else(|| p.get("id"))
+                .or_else(|| p.get("driverKind"))
+                .and_then(|v| v.as_str());
+            if let Some(pid) = pid {
+                let norm_pid = crate::orca::orca_agent_to_provider(pid);
+                if p.get("omittedModels")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                {
+                    partial_providers.insert(norm_pid.to_string());
+                }
+                if let Some(models) = p.get("models").and_then(|v| v.as_array()) {
+                    for m in models {
+                        let mid = m
+                            .as_str()
+                            .or_else(|| m.get("id").or_else(|| m.get("model")).and_then(|v| v.as_str()));
+                        if let Some(mid) = mid {
+                            available.insert((norm_pid.to_string(), mid.to_string()));
+                            let effs = extract_model_efforts(m);
+                            if !effs.is_empty() {
+                                model_efforts.insert((norm_pid.to_string(), mid.to_string()), effs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some(LiveCapabilities {
+            available,
+            partial_providers,
+            model_efforts,
+        });
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if is_provider_disabled(item) {
+                continue;
+            }
+            let pid = item
+                .get("providerInstanceId")
+                .or_else(|| item.get("provider_instance"))
+                .or_else(|| item.get("provider"))
+                .and_then(|v| v.as_str());
+            let mid = item
+                .get("model")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str());
+            if let (Some(pid), Some(mid)) = (pid, mid) {
+                let norm_pid = crate::orca::orca_agent_to_provider(pid);
+                available.insert((norm_pid.to_string(), mid.to_string()));
+                let effs = extract_model_efforts(item);
+                if !effs.is_empty() {
+                    model_efforts.insert((norm_pid.to_string(), mid.to_string()), effs);
+                }
+            }
+        }
+        return Some(LiveCapabilities {
+            available,
+            partial_providers,
+            model_efforts,
+        });
+    }
+    None
+}
+
+/// Return sorted `(provider_instance, model)` pairs present in live `capabilities_json`
+/// that are neither cataloged in `models` nor matched by `ignored_models` (supports `*` globs).
+pub fn detect_new_models(models_toml: &str, capabilities_json: &Value) -> Vec<(String, String)> {
+    let Ok(catalog) = toml::from_str::<ModelsCatalog>(models_toml) else {
+        return Vec::new();
+    };
+    let Some(live) = extract_live_capabilities(capabilities_json) else {
+        return Vec::new();
+    };
+    let known: HashSet<(String, String)> = catalog
+        .models
+        .iter()
+        .map(|m| (m.provider_instance.clone(), m.id.clone()))
+        .collect();
+    let mut novel: Vec<(String, String)> = live
+        .available
+        .into_iter()
+        .filter(|(prov, model)| {
+            !known.contains(&(prov.clone(), model.clone()))
+                && !catalog
+                    .ignored_models
+                    .iter()
+                    .any(|ig| ig.provider_instance == *prov && wildcard_matches(&ig.model, model))
+        })
+        .collect();
+    novel.sort();
+    novel
+}
+
+/// Return sorted `(provider_instance, model)` pairs cataloged in `models` that are no longer
+/// present in live `capabilities_json` (skipping providers with `omittedModels > 0`).
+pub fn detect_removed_models(models_toml: &str, capabilities_json: &Value) -> Vec<(String, String)> {
+    let Ok(catalog) = toml::from_str::<ModelsCatalog>(models_toml) else {
+        return Vec::new();
+    };
+    let Some(live) = extract_live_capabilities(capabilities_json) else {
+        return Vec::new();
+    };
+    let live_providers: HashSet<&str> = live.available.iter().map(|(p, _)| p.as_str()).collect();
+    let mut removed: Vec<(String, String)> = catalog
+        .models
+        .into_iter()
+        .filter(|m| {
+            live_providers.contains(m.provider_instance.as_str())
+                && !live.partial_providers.contains(&m.provider_instance)
+                && !live
+                    .available
+                    .contains(&(m.provider_instance.clone(), m.id.clone()))
+        })
+        .map(|m| (m.provider_instance, m.id))
+        .collect();
+    removed.sort();
+    removed
+}
+
+/// Per-pool conservative health evaluation:
+/// - Within a window, `remaining_pct` only decreases, so a stale reading at <= 3% (`Empty`)
+///   or <= 10% (`Reserve`) is still enforced conservatively.
+/// - Once `reset_at` has passed, the pool is treated as freshly reset (100%, `Ok`), flagged stale.
+/// - Missing quota rows default to `Ok` with `stale = true`, never disabling other fresh pools.
+fn evaluate_model_pools(
+    catalog: &ModelsCatalog,
+    spec: &ModelSpec,
+    quotas: &[QuotaEntry],
+    now_epoch_secs: u64,
+) -> (PoolBand, f64, bool) {
+    let mut worst_band = PoolBand::Ok;
+    let mut min_headroom = f64::INFINITY;
+    let mut any_stale = false;
+
+    if spec.quota_pools.is_empty() {
+        return (PoolBand::Ok, f64::INFINITY, false);
+    }
+
+    for pool_name in &spec.quota_pools {
+        let Some(q) = quotas.iter().find(|entry| &entry.pool == pool_name) else {
+            any_stale = true;
+            continue;
+        };
+        let window_days = catalog
+            .pools
+            .get(pool_name)
+            .map(|p| p.window_days)
+            .unwrap_or(7);
+        let updated_stale = match parse_iso_to_epoch_secs(&q.updated_at) {
+            Some(ts) => now_epoch_secs.saturating_sub(ts) > STALE_QUOTA_SECS,
+            None => true,
+        };
+        let reset_ts = parse_iso_to_epoch_secs(&q.reset_at);
+        if reset_ts.is_some_and(|r| now_epoch_secs >= r) {
+            // Window already reset; treat as 100% until refreshed, but flag stale.
+            any_stale = true;
+            min_headroom = min_headroom.min(1.0);
+            continue;
+        }
+        if updated_stale || reset_ts.is_none() {
+            any_stale = true;
+        }
+        let h = match reset_ts {
+            Some(r) => pace_headroom(q.remaining_pct, r, now_epoch_secs, window_days),
+            None => (q.remaining_pct.max(0.0) / 100.0).min(1.0),
+        };
+        min_headroom = min_headroom.min(h);
+        let band = if q.remaining_pct <= 3.0 {
+            PoolBand::Empty
+        } else if q.remaining_pct <= 10.0 {
+            PoolBand::Reserve
+        } else if h < 0.75 {
+            PoolBand::Tight
+        } else {
+            PoolBand::Ok
+        };
+        if band > worst_band {
+            worst_band = band;
+        }
+    }
+
+    (worst_band, min_headroom, any_stale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_decision(
+    spec: &ModelSpec,
+    effort: String,
+    effort_capped: bool,
+    isolation: String,
+    role: &str,
+    stakes: Stakes,
+    level: usize,
+    rung: usize,
+    degraded: bool,
+    is_override: bool,
+    override_reason: Option<String>,
+    quota_stale: bool,
+    rationale: String,
+) -> RouteDecision {
+    let options_json = json!({ &spec.effort_key: &effort });
+    let c_eff_est = c_eff_for_effort(spec.price, &effort);
+    RouteDecision {
+        provider_instance: spec.provider_instance.clone(),
+        underlying_vendor: spec.underlying_vendor.clone(),
+        model: spec.id.clone(),
+        effort_key: spec.effort_key.clone(),
+        effort_value: effort,
+        effort_capped,
+        options_json,
+        quota_pools: spec.quota_pools.clone(),
+        isolation,
+        role: role.to_string(),
+        stakes,
+        level,
+        rung,
+        degraded,
+        c_eff_est,
+        is_override,
+        override_reason,
+        quota_stale,
+        rationale,
+    }
+}
+
+pub fn select_route(
+    models_toml: &str,
+    req: &RouteRequest,
+    capabilities_json: Option<&Value>,
+    quotas: &[QuotaEntry],
+    uses_24h: &HashMap<String, usize>,
+    now_epoch_secs: u64,
+) -> LtgResult<RouteDecision> {
+    let (role, default_isolation) = kind_spec(&req.kind)?;
+    if req.stakes != Stakes::Routine
+        && req
+            .stakes_reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(LtgError::new(
+            "missing_stakes_reason",
+            format!("stakes='{}' requires a non-empty stakes_reason", req.stakes.as_str()),
+        ));
+    }
+    if let Some(ref tag) = req.need
+        && !VALID_NEEDS.contains(&tag.as_str())
+    {
+        return Err(LtgError::new(
+            "invalid_need",
+            format!("unknown need tag '{tag}'; valid tags: {}", VALID_NEEDS.join(", ")),
+        ));
+    }
+    if req.kind == "review" && req.exclude_vendors.is_empty() {
+        return Err(LtgError::new(
+            "missing_exclude_vendors",
+            "review requires exclude_vendors with the author's underlying_vendor",
+        ));
+    }
+
+    let catalog = load_catalog(models_toml)?;
+    let ladder = catalog
+        .ladders
+        .get(&req.kind)
+        .ok_or_else(|| LtgError::new("invalid_kind", format!("missing ladder for {}", req.kind)))?;
+    let available = capabilities_json.and_then(extract_live_capabilities);
+    let isolation = req
+        .requested_isolation
+        .clone()
+        .unwrap_or_else(|| default_isolation.to_string());
+
+    let level = req.stakes.base_level() + req.attempt;
+    let start_rung = level.min(3);
+    let effort_steps = level.saturating_sub(3);
+
+    let excluded: HashSet<&str> = req.exclude_vendors.iter().map(String::as_str).collect();
+
+    if let Some(ref ov_model) = req.override_model {
+        if req
+            .override_reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Err(LtgError::new(
+                "missing_override_reason",
+                "override_model requires a non-empty override_reason",
+            ));
+        }
+        let spec = catalog
+            .models
+            .iter()
+            .find(|m| {
+                (m.id == *ov_model || m.key() == *ov_model)
+                    && req
+                        .override_provider
+                        .as_ref()
+                        .is_none_or(|p| m.provider_instance == *p)
+            })
+            .ok_or_else(|| {
+                LtgError::new("unknown_model", format!("unknown override model: {ov_model}"))
+            })?;
+        if excluded.contains(spec.underlying_vendor.as_str()) {
+            return Err(LtgError::new(
+                "blocked_no_independent_vendor",
+                "override model shares an excluded underlying_vendor",
+            ));
+        }
+        if let Some(ref avail) = available
+            && !avail.allows(&spec.provider_instance, &spec.id)
+        {
+            return Err(LtgError::new(
+                "model_unavailable",
+                format!(
+                    "override model {}:{} not in capabilities",
+                    spec.provider_instance, spec.id
+                ),
+            ));
+        }
+        if req.est_ctx_tok > (spec.max_ctx * 3) / 4 {
+            return Err(LtgError::new(
+                "context_limit_exceeded",
+                format!(
+                    "est_ctx_tok {} exceeds 75% of {} max_ctx {}",
+                    req.est_ctx_tok, spec.id, spec.max_ctx
+                ),
+            ));
+        }
+        let (band, _, stale) = evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
+        if band == PoolBand::Empty {
+            return Err(LtgError::new(
+                "quota_exhausted",
+                format!("override model {}:{} pool is <=3% (empty)", spec.provider_instance, spec.id),
+            ));
+        }
+        let desired = req.override_effort.as_deref().unwrap_or("medium");
+        let effective = effective_allowed_efforts(spec, available.as_ref());
+        let (effort, capped) = resolve_explicit_effort(spec, desired, &effective)?;
+        return Ok(build_decision(
+            spec,
+            effort,
+            capped,
+            isolation,
+            role,
+            req.stakes,
+            level,
+            start_rung,
+            false,
+            true,
+            req.override_reason.clone(),
+            stale,
+            format!(
+                "{} L{}/R{} stakes={} | override {}:{} [{}]",
+                req.kind,
+                level,
+                start_rung,
+                req.stakes.as_str(),
+                spec.provider_instance,
+                spec.id,
+                band.as_str()
+            ),
+        ));
+    }
+
+    if let Some(ref ov_eff) = req.override_effort {
+        validate_effort_name(ov_eff)?;
+        if req
+            .override_reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Err(LtgError::new(
+                "missing_override_reason",
+                "override_effort requires a non-empty override_reason",
+            ));
+        }
+    }
+
+    // Search upward from start_rung first. Only Routine tasks may degrade downward if upward rungs fail.
+    let mut search_order: Vec<(usize, bool)> = (start_rung..=3).map(|r| (r, false)).collect();
+    if req.stakes == Stakes::Routine && start_rung > 1 {
+        for r in (1..start_rung).rev() {
+            search_order.push((r, true));
+        }
+    }
+
+    let mut any_vendor_block = false;
+    let mut any_quota_block = false;
+    let mut skip_notes: Vec<String> = Vec::new();
+
+    for (rung_num, degraded) in search_order {
+        let groups = ladder.rung(rung_num);
+        struct Candidate<'a> {
+            spec: &'a ModelSpec,
+            effort: String,
+            effort_capped: bool,
+            band: PoolBand,
+            headroom: f64,
+            stale: bool,
+            need_miss: bool,
+            group_index: usize,
+            uses_24h: usize,
+            peer_index: usize,
+            instance_index: usize,
+        }
+        let mut eligible: Vec<Candidate<'_>> = Vec::new();
+
+        for (group_index, group) in groups.iter().enumerate() {
+            let peers = parse_group(group)?;
+            for (peer_index, (logical, base_effort)) in peers.into_iter().enumerate() {
+                let mut instance_index = 0usize;
+                for spec in &catalog.models {
+                    if spec.key() != logical && spec.id != logical {
+                        continue;
+                    }
+                    let cur_inst = instance_index;
+                    instance_index += 1;
+
+                    if let Some(ref avail) = available
+                        && !avail.allows(&spec.provider_instance, &spec.id)
+                    {
+                        skip_notes.push(format!("{}:{}[unavail]", spec.provider_instance, spec.id));
+                        continue;
+                    }
+                    if req.est_ctx_tok > (spec.max_ctx * 3) / 4
+                        || spec.route_ctx_cap.is_some_and(|cap| req.est_ctx_tok > cap)
+                    {
+                        skip_notes.push(format!("{}[ctx]", spec.id));
+                        continue;
+                    }
+                    if excluded.contains(spec.underlying_vendor.as_str()) {
+                        any_vendor_block = true;
+                        skip_notes.push(format!("{}[vendor]", spec.id));
+                        continue;
+                    }
+                    let (band, headroom, stale) =
+                        evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
+                    if band == PoolBand::Empty
+                        || (band == PoolBand::Reserve && req.stakes != Stakes::Critical)
+                    {
+                        any_quota_block = true;
+                        skip_notes.push(format!("{}:{}[{}]", spec.provider_instance, spec.id, band.as_str()));
+                        continue;
+                    }
+                    let effective = effective_allowed_efforts(spec, available.as_ref());
+                    let (effort, effort_capped) = match req.override_effort.as_deref() {
+                        Some(ov) => resolve_explicit_effort(spec, ov, &effective)?,
+                        None => {
+                            let (desired, step_capped) =
+                                resolve_effort_with_steps(spec, base_effort, effort_steps)?;
+                            let (clamped, live_capped) =
+                                clamp_effort_to_allowed(spec, &desired, &effective)?;
+                            (clamped, step_capped || live_capped)
+                        }
+                    };
+                    let need_miss = req
+                        .need
+                        .as_deref()
+                        .is_some_and(|tag| !spec.tags.iter().any(|t| t == tag));
+                    let model_uses = uses_24h
+                        .get(&spec.id)
+                        .copied()
+                        .unwrap_or(0)
+                        + if spec.key() != spec.id {
+                            uses_24h.get(spec.key()).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                    eligible.push(Candidate {
+                        spec,
+                        effort,
+                        effort_capped,
+                        band,
+                        headroom,
+                        stale,
+                        need_miss,
+                        group_index,
+                        uses_24h: model_uses,
+                        peer_index,
+                        instance_index: cur_inst,
+                    });
+                }
+            }
+        }
+
+        if eligible.is_empty() {
+            continue;
+        }
+
+        eligible.sort_by_key(|c| {
+            (
+                c.band == PoolBand::Reserve,
+                c.need_miss,
+                c.band == PoolBand::Tight,
+                c.group_index,
+                c.uses_24h,
+                c.peer_index,
+                c.instance_index,
+            )
+        });
+
+        let best = &eligible[0];
+        let need_note = match &req.need {
+            Some(tag) if best.need_miss => format!(" need={tag}(unmatched)"),
+            Some(tag) => format!(" need={tag}"),
+            None => String::new(),
+        };
+        let hr_str = if best.headroom.is_finite() {
+            format!(" h={:.2}", best.headroom)
+        } else {
+            String::new()
+        };
+        let mut rationale = format!(
+            "{} L{}/R{} stakes={}{} | pick {}:{}@{} [{}{}, g{}, uses24h={}]",
+            req.kind,
+            level,
+            rung_num,
+            req.stakes.as_str(),
+            need_note,
+            best.spec.provider_instance,
+            best.spec.id,
+            best.effort,
+            best.band.as_str(),
+            hr_str,
+            best.group_index,
+            best.uses_24h,
+        );
+        if degraded {
+            rationale.push_str(" DEGRADED");
+        }
+        if !skip_notes.is_empty() {
+            let preview: Vec<&str> = skip_notes.iter().take(4).map(String::as_str).collect();
+            rationale.push_str(&format!(" | skip {}", preview.join(", ")));
+        }
+
+        return Ok(build_decision(
+            best.spec,
+            best.effort.clone(),
+            best.effort_capped,
+            isolation,
+            role,
+            req.stakes,
+            level,
+            rung_num,
+            degraded,
+            req.override_effort.is_some(),
+            req.override_reason.clone(),
+            best.stale,
+            rationale,
+        ));
+    }
+
+    if any_vendor_block && !any_quota_block {
+        return Err(LtgError::new(
+            "blocked_no_independent_vendor",
+            format!(
+                "no eligible candidate for {} outside excluded vendors {:?} (skips: {})",
+                req.kind,
+                req.exclude_vendors,
+                skip_notes.join(", ")
+            ),
+        ));
+    }
+    if any_quota_block {
+        return Err(LtgError::new(
+            "quota_exhausted",
+            format!(
+                "all eligible candidates for {} shed by quota (skips: {})",
+                req.kind,
+                skip_notes.join(", ")
+            ),
+        ));
+    }
+    Err(LtgError::new(
+        "no_eligible_route",
+        format!(
+            "no eligible candidate for {} L{}/R{} (skips: {})",
+            req.kind,
+            level,
+            start_rung,
+            skip_notes.join(", ")
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::epoch_secs_to_iso;
+    use std::fs;
+
+    fn base_req(kind: &str) -> RouteRequest {
+        RouteRequest {
+            kind: kind.to_string(),
+            stakes: Stakes::Routine,
+            stakes_reason: None,
+            attempt: 0,
+            est_ctx_tok: 20_000,
+            need: None,
+            exclude_vendors: Vec::new(),
+            override_model: None,
+            override_provider: None,
+            override_effort: None,
+            override_reason: None,
+            requested_isolation: None,
+        }
+    }
+
+    fn make_quota(pool: &str, pct: f64, reset: u64, updated: u64) -> QuotaEntry {
+        QuotaEntry {
+            pool: pool.to_string(),
+            remaining_pct: pct,
+            reset_at: epoch_secs_to_iso(reset),
+            updated_at: epoch_secs_to_iso(updated),
+        }
+    }
+
+    fn healthy_quotas(now: u64) -> Vec<QuotaEntry> {
+        let week_reset = now + 302_400; // 3.5 days left (50% of week)
+        let month_reset = now + 1_296_000; // 15 days left (50% of month)
+        vec![
+            make_quota("codex-weekly", 80.0, week_reset, now),
+            make_quota("claude-weekly", 80.0, week_reset, now),
+            make_quota("claude-fable-weekly", 80.0, week_reset, now),
+            make_quota("gemini-weekly", 80.0, week_reset, now),
+            make_quota("google-ai-plan-monthly", 80.0, month_reset, now),
+        ]
+    }
+
+    #[test]
+    fn default_catalog_validates_and_includes_carbon() {
+        let cat = load_catalog(DEFAULT_MODELS_TOML).unwrap();
+        assert_eq!(cat.schema, 3);
+        assert!(cat.models.iter().any(|m| m.id == "gemini-4-carbon"));
+        assert!(!cat.ignored_models.iter().any(|m| m.model.contains("gemini-4-carbon")));
+        assert_eq!(cat.ladders.len(), 7);
+    }
+
+    #[test]
+    fn ensure_models_toml_upgrades_legacy_schema() {
+        let dir = std::env::temp_dir().join(format!("ltg_route_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("models.toml"), "schema = 2\n").unwrap();
+        let path = ensure_models_toml(&dir).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content, DEFAULT_MODELS_TOML);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_kinds_are_rejected_with_no_backward_compat() {
+        let now = 1_800_000_000;
+        for old in ["sweep", "council", "code", "visual"] {
+            let err = select_route(DEFAULT_MODELS_TOML, &base_req(old), None, &[], &HashMap::new(), now)
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_kind");
+        }
+    }
+
+    #[test]
+    fn within_rung_fitness_and_peer_rotation_fix_hydrogen_monopoly() {
+        let now = 1_800_000_000;
+        // Even with empty/stale quotas, edit R1 picks gpt-6.2-sol@medium (FC2@med 38.3% vs Sonnet 15.0%)!
+        let d1 = select_route(DEFAULT_MODELS_TOML, &base_req("edit"), None, &[], &HashMap::new(), now).unwrap();
+        assert_eq!(d1.model, "gpt-6.2-sol");
+        assert_eq!(d1.effort_key, "reasoningEffort");
+        assert_eq!(d1.effort_value, "medium");
+        assert_eq!(d1.isolation, "worktree");
+
+        // Review R1 alternates peers gpt-6.2-sol and gemini-4-hydrogen via 24h usage count.
+        let mut rev = base_req("review");
+        rev.exclude_vendors = vec!["anthropic".into()];
+        let mut uses = HashMap::new();
+        let r1 = select_route(DEFAULT_MODELS_TOML, &rev, None, &[], &uses, now).unwrap();
+        assert_eq!(r1.model, "gpt-6.2-sol");
+        uses.insert("gpt-6.2-sol".to_string(), 1);
+        let r2 = select_route(DEFAULT_MODELS_TOML, &rev, None, &[], &uses, now).unwrap();
+        assert_eq!(r2.model, "gemini-4-hydrogen");
+
+        // Experiment R1 prefers gpt-6.2-sol directly over hydrogen.
+        let exp = select_route(DEFAULT_MODELS_TOML, &base_req("experiment"), None, &[], &HashMap::new(), now).unwrap();
+        assert_eq!(exp.model, "gpt-6.2-sol");
+
+        // Run R1 uses shared isolation and cheap fast tier (hydrogen/terra at low).
+        let run = select_route(DEFAULT_MODELS_TOML, &base_req("run"), None, &[], &HashMap::new(), now).unwrap();
+        assert_eq!(run.isolation, "shared");
+        assert_eq!(run.model, "gemini-4-hydrogen");
+        assert_eq!(run.effort_value, "low");
+    }
+
+    #[test]
+    fn critical_stakes_starts_at_rung3_plus_effort_step_immediately() {
+        let now = 1_800_000_000;
+        let quotas = healthy_quotas(now);
+
+        // Missing stakes_reason for critical is rejected.
+        let mut bad = base_req("design");
+        bad.stakes = Stakes::Critical;
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &bad, None, &quotas, &HashMap::new(), now)
+                .unwrap_err()
+                .code,
+            "missing_stakes_reason"
+        );
+
+        // With reason, attempt 0 starts at L4 -> Rung 3 +1 effort step (xhigh!).
+        let mut req = base_req("design");
+        req.stakes = Stakes::Critical;
+        req.stakes_reason = Some("initial project architecture".to_string());
+        let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d.rung, 3);
+        assert_eq!(d.level, 4);
+        assert_eq!(d.model, "claude-fable-5-2");
+        assert_eq!(d.effort_value, "xhigh");
+
+        // Excluding anthropic and openai selects Google's neon at xhigh (capped from xhigh+1 -> xhigh).
+        req.exclude_vendors = vec!["anthropic".into(), "openai".into()];
+        let d_g = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_g.model, "gemini-4-neon");
+        assert_eq!(d_g.effort_value, "xhigh");
+        assert!(d_g.effort_capped);
+    }
+
+    #[test]
+    fn need_tags_and_neon_vs_carbon_specialties_route_accurately() {
+        let now = 1_800_000_000;
+        let quotas = healthy_quotas(now);
+
+        // Review requires exclude_vendors.
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &base_req("review"), None, &quotas, &HashMap::new(), now)
+                .unwrap_err()
+                .code,
+            "missing_exclude_vendors"
+        );
+
+        // High-stakes review selects gemini-4-neon ahead of carbon (31-7 head-to-head, Bug Hunt 60.4 vs 57.3, 25% cheaper).
+        let mut rev = base_req("review");
+        rev.stakes = Stakes::High;
+        rev.stakes_reason = Some("backtest audit".into());
+        rev.exclude_vendors = vec!["openai".into()];
+        let d_rev = select_route(DEFAULT_MODELS_TOML, &rev, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_rev.model, "gemini-4-neon");
+        assert_eq!(d_rev.effort_value, "high");
+
+        // View R2 with need=vision promotes gemini-4-carbon (verified MMMU-Pro 89.2%).
+        let mut view_vis = base_req("view");
+        view_vis.stakes = Stakes::High;
+        view_vis.stakes_reason = Some("pixel-accurate visual check".into());
+        view_vis.need = Some("vision".into());
+        let d_vis = select_route(DEFAULT_MODELS_TOML, &view_vis, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_vis.model, "gemini-4-carbon");
+
+        // View R1 with need=cua picks claude-sonnet-5-5; need=video picks gemini-4-hydrogen.
+        let mut vis_cua = base_req("view");
+        vis_cua.need = Some("cua".into());
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &vis_cua, None, &quotas, &HashMap::new(), now)
+                .unwrap()
+                .model,
+            "claude-sonnet-5-5"
+        );
+        let mut vis_vid = base_req("view");
+        vis_vid.need = Some("video".into());
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &vis_vid, None, &quotas, &HashMap::new(), now)
+                .unwrap()
+                .model,
+            "gemini-4-hydrogen"
+        );
+    }
+
+    #[test]
+    fn per_pool_staleness_and_stakes_reserve_and_mirror_spillover() {
+        let now = 1_800_000_000;
+        let week_reset = now + 302_400;
+        let month_reset = now + 1_296_000;
+        let stale_ts = now - 8 * 3600;
+
+        // Even if google-ai-plan-monthly is stale, a 2% claude-fable-weekly STILL blocks Fable!
+        let quotas = vec![
+            make_quota("claude-weekly", 80.0, week_reset, now),
+            make_quota("claude-fable-weekly", 2.0, week_reset, now),
+            make_quota("codex-weekly", 80.0, week_reset, now),
+            make_quota("gemini-weekly", 80.0, week_reset, now),
+            make_quota("google-ai-plan-monthly", 50.0, month_reset, stale_ts),
+        ];
+        let mut req = base_req("design");
+        req.stakes = Stakes::Critical;
+        req.stakes_reason = Some("major strategy".into());
+        let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d.model, "gemini-4-neon");
+
+        // At 8% remaining (Reserve band), routine/high are shed, but critical is admitted.
+        let reserve_quotas = vec![
+            make_quota("codex-weekly", 8.0, week_reset, now),
+            make_quota("claude-weekly", 8.0, week_reset, now),
+            make_quota("claude-fable-weekly", 8.0, week_reset, now),
+            make_quota("gemini-weekly", 8.0, week_reset, now),
+            make_quota("google-ai-plan-monthly", 8.0, month_reset, now),
+        ];
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &base_req("edit"), None, &reserve_quotas, &HashMap::new(), now)
+                .unwrap_err()
+                .code,
+            "quota_exhausted"
+        );
+        let d_crit = select_route(DEFAULT_MODELS_TOML, &req, None, &reserve_quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_crit.model, "claude-fable-5-2");
+
+        // Antigravity gemini-weekly tight/empty spills cleanly to opencode google-ai-plan mirror!
+        let spill_quotas = vec![
+            make_quota("claude-weekly", 80.0, week_reset, now),
+            make_quota("codex-weekly", 80.0, week_reset, now),
+            make_quota("gemini-weekly", 2.0, week_reset, now),
+            make_quota("google-ai-plan-monthly", 80.0, month_reset, now),
+        ];
+        let mut rev = base_req("review");
+        rev.stakes = Stakes::High;
+        rev.stakes_reason = Some("audit".into());
+        rev.exclude_vendors = vec!["openai".into(), "anthropic".into()];
+        let d_spill = select_route(DEFAULT_MODELS_TOML, &rev, None, &spill_quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_spill.provider_instance, "opencode");
+        assert_eq!(d_spill.model, "google-ai-plan/gemini-4-neon");
+        assert_eq!(d_spill.underlying_vendor, "google");
+    }
+
+    #[test]
+    fn upward_fallback_recovers_when_starting_rung_is_emptied() {
+        let now = 1_800_000_000;
+        let quotas = healthy_quotas(now);
+        // Capabilities only contain Rung 2 models for read -> R1 is emptied, must search upward to R2.
+        let caps = json!({
+            "providers": [
+                {"providerInstanceId": "codex", "canRunChildTask": true, "models": [{"id": "gpt-6.1-terra"}]},
+                {"providerInstanceId": "antigravity", "canRunChildTask": true, "models": [{"id": "gemini-4-hydrogen"}]}
+            ]
+        });
+        let d = select_route(DEFAULT_MODELS_TOML, &base_req("read"), Some(&caps), &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d.rung, 2);
+        assert!(!d.degraded);
+        assert!(matches!(d.model.as_str(), "gemini-4-hydrogen" | "gpt-6.1-terra"));
+    }
+
+    #[test]
+    fn haiku_100k_cap_and_top_override_and_empty_caps() {
+        let now = 1_800_000_000;
+        let quotas = healthy_quotas(now);
+        let mut big_read = base_req("read");
+        big_read.est_ctx_tok = 150_000;
+        let d = select_route(DEFAULT_MODELS_TOML, &big_read, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d.model, "gpt-6-luna");
+
+        // Override with pseudo-effort "top" resolves to model's max allowed effort.
+        let mut ov = base_req("edit");
+        ov.override_model = Some("gemini-4-carbon".into());
+        ov.override_effort = Some("top".into());
+        ov.override_reason = Some("deep defensive audit".into());
+        let d_ov = select_route(DEFAULT_MODELS_TOML, &ov, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_ov.effort_value, "high");
+
+        // Unknown effort string is rejected (never silently mapped to medium).
+        ov.override_effort = Some("mega".into());
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &ov, None, &quotas, &HashMap::new(), now)
+                .unwrap_err()
+                .code,
+            "invalid_effort"
+        );
+
+        // Explicitly empty live providers list means 0 available models (not disabled filter).
+        let empty_caps = json!({"providers": []});
+        assert_eq!(
+            select_route(DEFAULT_MODELS_TOML, &base_req("edit"), Some(&empty_caps), &quotas, &HashMap::new(), now)
+                .unwrap_err()
+                .code,
+            "no_eligible_route"
+        );
+    }
+
+    #[test]
+    fn live_catalog_detection_ignores_disabled_and_tracks_all_44_models() {
+        let caps = json!({
+            "providers": [
+                {
+                    "providerInstanceId": "codex", "canRunChildTask": true,
+                    "models": [
+                        {"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-6.1-terra"},
+                        {"id": "gpt-6.1-sol"}, {"id": "gpt-6-astra"}, {"id": "gpt-6-sol"},
+                        {"id": "gpt-6-luna"}, {"id": "gpt-5.6-luna"}
+                    ]
+                },
+                {
+                    "providerInstanceId": "claudeAgent", "canRunChildTask": true,
+                    "models": [
+                        {"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}, {"id": "claude-fable-5-2"},
+                        {"id": "claude-haiku-5-5"}, {"id": "claude-fable-5-1"}, {"id": "claude-fable-5"},
+                        {"id": "claude-opus-5"}, {"id": "claude-opus-4-8"}, {"id": "claude-opus-4-7"},
+                        {"id": "claude-opus-4-6"}, {"id": "claude-opus-4-5"}, {"id": "claude-sonnet-5"},
+                        {"id": "claude-sonnet-4-6"}, {"id": "claude-haiku-4-5"}
+                    ]
+                },
+                {
+                    "providerInstanceId": "antigravity", "canRunChildTask": true,
+                    "models": [
+                        {"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-4-hydrogen"},
+                        {"id": "gemini-pro-orchestrator-neon"}, {"id": "gemini-pro-orchestrator"},
+                        {"id": "gemini-pro-orchestrator-argon"}, {"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}
+                    ]
+                },
+                {
+                    "providerInstanceId": "opencode", "canRunChildTask": true,
+                    "models": [
+                        {"id": "google-ai-plan/gemini-3.5-flash-lite"}, {"id": "google-ai-plan/gemini-4-carbon"},
+                        {"id": "google-ai-plan/gemini-4-hydrogen"}, {"id": "google-ai-plan/gemini-4-neon"},
+                        {"id": "google-ai-plan/gemini-flash-lite-latest"}, {"id": "opencode/big-pickle"},
+                        {"id": "opencode/deepseek-v4.1-flash-free"}, {"id": "opencode/flint-v1.1-free"},
+                        {"id": "opencode/nemotron-3.5-lightning-free"}, {"id": "opencode/nemotron-3.5-super-vl-free"},
+                        {"id": "opencode/hy4-flash-free"}, {"id": "opencode/subq-savant-1.4-free"},
+                        {"id": "opencode/mimo-v2.6-flash-free"}, {"id": "opencode/iceman-free"}
+                    ]
+                },
+                {
+                    "providerInstanceId": "fx", "canRunChildTask": false,
+                    "constraints": ["Provider instance is disabled."],
+                    "models": [{"id": "default"}]
+                }
+            ]
+        });
+        assert!(detect_new_models(DEFAULT_MODELS_TOML, &caps).is_empty());
+        assert!(detect_removed_models(DEFAULT_MODELS_TOML, &caps).is_empty());
+    }
+
+    #[test]
+    fn clamps_effort_to_live_orca_and_t3_capabilities() {
+        let now = 1_796_000_000u64;
+        let quotas = healthy_quotas(now);
+
+        // Orca advertises antigravity:gemini-4-neon with only low/medium/high (no xhigh)
+        // and claude-fable-5-2 without ultrathink.
+        let orca_caps = json!({
+            "host": "orca",
+            "providers": [
+                {
+                    "providerInstanceId": "antigravity",
+                    "canRunChildTask": true,
+                    "models": [
+                        {"id": "gemini-4-neon", "efforts": ["low", "medium", "high"]}
+                    ]
+                },
+                {
+                    "providerInstanceId": "claudeAgent",
+                    "canRunChildTask": true,
+                    "models": [
+                        {"id": "claude-fable-5-2", "efforts": ["low", "medium", "high", "xhigh", "max"]}
+                    ]
+                }
+            ]
+        });
+
+        // review R3 has gemini-4-neon@xhigh; with anthropic+openai excluded, neon is chosen
+        // and must clamp xhigh -> high to match Orca's live capabilities.
+        let mut rev = base_req("review");
+        rev.stakes = Stakes::Critical;
+        rev.stakes_reason = Some("architecture audit".into());
+        rev.exclude_vendors = vec!["anthropic".into(), "openai".into()];
+        let d = select_route(
+            DEFAULT_MODELS_TOML,
+            &rev,
+            Some(&orca_caps),
+            &quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d.model, "gemini-4-neon");
+        assert_eq!(d.effort_value, "high");
+        assert!(d.effort_capped);
+
+        // Override requesting ultrathink on Orca claude-fable-5-2 clamps to max.
+        let mut ov = base_req("design");
+        ov.override_model = Some("claude-fable-5-2".into());
+        ov.override_effort = Some("ultrathink".into());
+        ov.override_reason = Some("deep verification".into());
+        let d_ov = select_route(
+            DEFAULT_MODELS_TOML,
+            &ov,
+            Some(&orca_caps),
+            &quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_ov.effort_value, "max");
+        assert!(d_ov.effort_capped);
+
+        // T3 capabilities format (options[].values) also clamps cleanly.
+        let t3_caps = json!({
+            "providers": [
+                {
+                    "providerInstanceId": "antigravity",
+                    "canRunChildTask": true,
+                    "models": [
+                        {
+                            "id": "gemini-4-neon",
+                            "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}]
+                        }
+                    ]
+                }
+            ]
+        });
+        let d_t3 = select_route(
+            DEFAULT_MODELS_TOML,
+            &rev,
+            Some(&t3_caps),
+            &quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_t3.effort_value, "high");
+        assert!(d_t3.effort_capped);
+    }
+}
