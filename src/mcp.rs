@@ -146,8 +146,8 @@ fn tools_list_schema() -> Value {
             ("override_provider",string()),("override_effort",string()),("override_reason",string()),("isolation_reason",string()),("require_review",boolean()),("isolation",json!({"enum":["shared","worktree"]})),("bet",json!({"type":"object"}))]),
         tool("ltg_settle", "Land, abandon, or park an attempt, or record a card, frontier, wait resolution, quota, or harness issue.", &["epoch","generation","action"], &[
             ("epoch",integer()),("generation",integer()),("action",json!({"enum":["land","abandon","park","card","frontier","wait_resolve","quota","report_issue","bind","adopt"]})),
-            ("attempt_id",string()),("task_id",string()),("session_id",string()),("model",string()),("provider",string()),("effort",string()),("source_branch",string()),("source_worktree",string()),("confirmed_terminal",boolean()),("reason",string()),
-            ("failure_mode",string()),("evidence_ref",string()),("lineage_id",string()),("insight",string()),("reopen_when",string()),
+            ("attempt_id",string()),("task_id",string()),("session_id",string()),("model",string()),("provider",string()),("effort",string()),("source_branch",json!({"type":"string","description":"Only for a linked checkout. Supply with source_worktree."})),("source_worktree",json!({"type":"string","description":"Linked worktree path only. Omit both source fields for shared tasks."})),("confirmed_terminal",boolean()),("reason",string()),
+            ("failure_mode",string()),("evidence_ref",json!({"type":"string","minLength":1,"description":"Required for adopt and card. Cite the actual report, artifact or verified result."})),("lineage_id",string()),("insight",string()),("reopen_when",string()),
             ("binds_to",strings()),("model_gen",string()),("text",string()),("wait_id",string()),("status",string()),("resolution",string()),
             ("pool",string()),("remaining_pct",json!({"type":"number","minimum":0,"maximum":100})),("reset_at",string()),
             ("summary",string()),("issue_kind",string()),("detail",json!({"type":"object"}))]),
@@ -566,6 +566,7 @@ fn open_page(conn: &Connection, all: &[db::AttemptSummary], offset: usize) -> Lt
             _ => "Reconcile host receipt before retrying",
         };
         rows.push(json!({"id":a.id,"kind":a.kind,"status":a.status,"title":clip(&a.title,120),
+            "task_id":a.t3_task_id,"session_id":a.t3_thread_id,"isolation":a.isolation,
             "next":next,"wait_id":wait.as_ref().map(|w|&w.0),"condition":wait.as_ref().map(|w|&w.1),
             "review_by":wait.as_ref().and_then(|w|w.2.as_ref()),"host_bound":a.t3_thread_id.is_some()}));
     }
@@ -574,6 +575,61 @@ fn open_page(conn: &Connection, all: &[db::AttemptSummary], offset: usize) -> Lt
         json!({"total":all.len(),"items":rows,"next_offset":(end<all.len()).then_some(end),
         "continue_with":"ltg_status(open_offset=next_offset)"}),
     )
+}
+
+fn delegation_advice(unfinished: &[db::AttemptSummary], free_trees: usize) -> Value {
+    let active = unfinished.iter().filter(|a| matches!(a.status.as_str(), "reserved" | "running")).count();
+    // Reservations consume capacity before the host provides a linked path.
+    let reserved = unfinished.iter().filter(|a| a.isolation == "worktree" && a.kind != "review"
+        && a.worktree_state == "none").count();
+    let free_trees = free_trees.saturating_sub(reserved);
+    let advice = if active > 0 {
+        "Check existing owners. Advance an independent path while workers run. Use callbacks for dependencies."
+    } else if free_trees == 0 {
+        "Reconcile occupied worktrees. Consider independent shared read or verification work with disjoint resources."
+    } else {
+        "Before a long solo step, dispatch independent investigation, verification or isolated edits together when that shortens the critical path. Keep tightly coupled work local."
+    };
+    json!({"active_or_reserved":active,"free_worktrees":free_trees,"advice":advice})
+}
+
+fn recent_outcomes(conn: &Connection, attempts: &[db::AttemptSummary]) -> LtgResult<Vec<Value>> {
+    let mut rows = Vec::new();
+    for a in attempts.iter().filter(|a| a.settled_at.is_some() || (a.status == "closed" && a.kind != "edit")).take(4) {
+        let evidence: Option<String> = conn.query_row(
+            "SELECT adopted_ref FROM evidence WHERE attempt_id=?1", [&a.id], |r| r.get(0)
+        ).optional()?.flatten();
+        rows.push(json!({"id":a.id,"status":a.status,"kind":a.kind,"landed_oid":a.landed_oid,
+            "summary":clip(a.summary_text.as_deref().unwrap_or(&a.title),180),
+            "evidence_ref":evidence.as_deref().map(|s|clip(s,160))}));
+    }
+    Ok(rows)
+}
+
+fn roll_reason(config: &LtgConfig, host: orca::HostKind, report: &trace::IngestReport) -> Option<&'static str> {
+    if report.driver_last_prompt_tok >= config.roll_prompt_tok {
+        Some("prompt_limit")
+    } else if report.driver_cum_uncached_in_tok >= config.roll_cum_in_tok {
+        Some("uncached_input_limit")
+    } else if host == orca::HostKind::Orca && orca::should_roll_orca(report) {
+        Some("orca_turns")
+    } else {
+        None
+    }
+}
+
+fn boundary_advice(config: &LtgConfig, session: &Value) -> Option<Value> {
+    if session[0] != "t3" {
+        return None;
+    }
+    let snapshot = trace::driver_snapshot(
+        &common::default_t3_state_db()?, session[1].as_str()?, session[2].as_str()?,
+    )?;
+    let reason = roll_reason(config, orca::HostKind::T3, &snapshot);
+    Some(json!({"roll_now":reason.is_some(),"roll_reason":reason,
+        "prompt_tokens":snapshot.prompt_known.then_some(snapshot.driver_last_prompt_tok),
+        "uncached_input_tokens":snapshot.driver_cum_uncached_in_tok,
+        "instruction":"Only for an already needed continuation after work drains. Check callbacks and queue first. Use freshContext=true for a roll. Do not wake just to measure context."}))
 }
 
 fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) -> LtgResult<Value> {
@@ -637,9 +693,8 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
         Err(e) => return Err(e),
     };
     let drift = last_landed.as_str().is_some_and(|oid| oid != head);
-    let roll_now = ingest.driver_last_prompt_tok >= config.roll_prompt_tok
-        || ingest.driver_cum_in_tok >= config.roll_cum_in_tok
-        || (host == orca::HostKind::Orca && orca::should_roll_orca(&ingest));
+    let reason = roll_reason(config, host, &ingest);
+    let roll_now = reason.is_some();
     let attempts = db::list_attempts_recent(conn, 20)?;
     let today = common::utc_today_ymd();
     let cards = db::list_active_cards(conn, 30)?;
@@ -889,11 +944,16 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
         wakeup_text.push_str("\nSee structured open and frontier.");
     }
     let mut out = json!({"dormant":false,"host":host.as_str(),"repo_id":repo.id,"epoch":fence.epoch,"generation":fence.generation,
-        "default_branch":branch,"head_oid":head,"drift_detected":drift,"roll_now":roll_now,
+        "default_branch":branch,"head_oid":head,"drift_detected":drift,"roll_now":roll_now,"roll_reason":reason,
         "t3_ingest_stale":ingest.stale,"t3_ingest":ingest,"open_worktrees":trees,
         "max_open_worktrees":config.max_open_worktrees,"new_models":new_models,"removed_models":removed_models,"wakeup_text":wakeup_text});
     out["usage"] = json!({"today_utc_cw_tok":health["today_utc_cw_tok"],"warning_threshold":config.daily_cw_tok_budget,"prompt_known":ingest.prompt_known});
     out["driver"] = driver;
+    out["driver"]["delegation"] = delegation_advice(&unfinished, config.max_open_worktrees.saturating_sub(trees));
+    out["driver"]["resume"] = json!("Start with frontier, open and recent_outcomes. Use ltg_status(attempt_id) for missing evidence. Read specific host items only for unresolved gaps. Use status for same-turn checks.");
+    if !known {
+        out["recent_outcomes"] = json!(recent_outcomes(conn, &attempts)?);
+    }
     out["server_version"] = json!(env!("CARGO_PKG_VERSION"));
     out["open"] = open_page(conn, &unfinished, 0)?;
     out["frontier"] = frontier;
@@ -915,7 +975,7 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
         conn,
         "last_wake",
         &json!({"version":env!("CARGO_PKG_VERSION"),"host":host.as_str(),"refresh_failed":stale,"at":common::utc_now_iso(),
-        "current_model":args["current_model"],"current_effort":args["current_effort"],"action":out["driver"]["action"]}),
+        "current_model":args["current_model"],"current_effort":args["current_effort"],"action":out["driver"]["action"],"roll_reason":reason}),
     )?;
     for _ in 0..3 {
         let estimate = json!(common::estimate_tokens(&serde_json::to_string_pretty(
@@ -1201,7 +1261,12 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
         let full_title = display_title(title, &route.model, &route.effort_value);
         let mut resp = json!({"ok":true,"host":host.as_str(),"attempt_id":id,"epoch":fence.epoch,"generation":fence.generation,
             "client_request_id":client_request_id,"brief_path":brief_path,"route":route,"review_required":require_review,"review_hash":review_hash,
-            "after_launch":"Record ltg_settle(action=bind,attempt_id,task_id,session_id,provider,model,effort,source_branch,source_worktree) with available host receipt fields. Reconcile uncertain launches before retrying.",
+            "after_launch":if route.isolation == "shared" {
+                "Bind immediately via ltg_settle(action=bind,attempt_id,task_id and/or session_id) with available provider, model and effort. Omit source_worktree and source_branch for shared tasks. Reconcile before retrying."
+            } else {
+                "Bind immediately via ltg_settle(action=bind,attempt_id,task_id and/or session_id) with available provider, model and effort. Include source_worktree and source_branch together only for a confirmed linked checkout. Reconcile before retrying."
+            },
+            "after_close":if kind == "edit" {"Review and land the verified edit."} else {"To adopt a closed result use ltg_settle(action=adopt,attempt_id,evidence_ref) with a concrete report or artifact reference."},
             "catalog_revision":stamp["catalog"],"refresh_capabilities":refresh});
         match host {
             orca::HostKind::T3 => {
@@ -1266,9 +1331,24 @@ fn settle(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) 
                         receipt[key] = json!(actual);
                     }
                 }
-                let path = optional(args, "source_worktree");
-                let branch = optional(args, "source_branch");
-                if path.is_some() || branch.is_some() {
+                let mut path = optional(args, "source_worktree").filter(|s| !s.trim().is_empty());
+                let mut branch = optional(args, "source_branch").filter(|s| !s.trim().is_empty());
+                if a.isolation == "shared" && (path.is_some() || branch.is_some()) {
+                    // Some hosts echo the shared root. It never belongs to this attempt or to GC.
+                    if let Some(p) = &path
+                        && win::normalize_final_path(Path::new(p)).ok().as_ref() != Some(&win::normalize_final_path(&repo.root)?)
+                    {
+                        return Err(invalid("shared checkout. Omit source_worktree and source_branch for shared tasks"));
+                    }
+                    if let Some(b) = &branch {
+                        let sym = git::run_git(&repo.root, &["symbolic-ref", "--quiet", "HEAD"])?;
+                        if !sym.status.success() || String::from_utf8_lossy(&sym.stdout).trim() != format!("refs/heads/{b}") {
+                            return Err(invalid("shared branch. Omit source_worktree and source_branch for shared tasks"));
+                        }
+                    }
+                    path = None;
+                    branch = None;
+                } else if path.is_some() || branch.is_some() {
                     let wt = Path::new(path.as_deref().ok_or_else(|| invalid("source_worktree"))?);
                     if a.isolation != "worktree"
                         || !wt.join(".git").is_file()
@@ -1311,8 +1391,10 @@ fn settle(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) 
                 if a.kind == "edit" || a.status != "closed" {
                     return Err(invalid("closed non-edit attempt"));
                 }
+                let reference = args["evidence_ref"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("evidence_ref for adopt. Cite the report or artifact for this closed attempt"))?;
                 tx.execute("INSERT INTO evidence(attempt_id,adopted_ref) VALUES(?1,?2) ON CONFLICT(attempt_id) DO UPDATE SET adopted_ref=excluded.adopted_ref",
-                  params![a.id,required(args,"evidence_ref")?])?;
+                  params![a.id,reference])?;
                 Ok(json!({"ok":true,"adopted":a.id}))
             }
             "abandon" | "park" => {
@@ -1375,7 +1457,7 @@ fn settle(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) 
             }
             "frontier" => {
                 db::set_meta(tx, "frontier", &json!(required(args, "text")?))?;
-                Ok(json!({"ok":true}))
+                Ok(json!({"ok":true,"continuation":boundary_advice(config, &meta(tx, "contract_session")?)}))
             }
             "wait_resolve" => {
                 let changed = db::resolve_wait(tx, required(args, "wait_id")?,
@@ -1852,6 +1934,23 @@ pub fn format_status_text(cwd: &Path, window_days: i64) -> LtgResult<String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn roll_only_for_current_context_or_uncached_accumulation() {
+        let config = LtgConfig::default();
+        let host = orca::HostKind::T3;
+        let mut report = trace::IngestReport {
+            driver_last_prompt_tok: 94_968, driver_cum_in_tok: 5_282_595,
+            driver_cum_uncached_in_tok: 69_923, ..Default::default()
+        };
+        assert_eq!(roll_reason(&config, host, &report), None);
+        report.driver_last_prompt_tok = 179_187;
+        assert_eq!(roll_reason(&config, host, &report), Some("prompt_limit"));
+        report.driver_last_prompt_tok = 0;
+        report.driver_cum_uncached_in_tok = config.roll_cum_in_tok;
+        assert_eq!(roll_reason(&config, host, &report), Some("uncached_input_limit"));
+        assert_eq!(boundary_advice(&config, &Value::Null), None);
+    }
 
     #[test]
     fn all_tool_names_are_advertised() {

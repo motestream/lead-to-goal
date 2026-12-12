@@ -23,8 +23,59 @@ pub struct IngestReport {
     pub prompt_known: bool,
     pub driver_cum_in_tok: i64,
     #[serde(default)]
+    pub driver_cum_uncached_in_tok: i64,
+    #[serde(default)]
+    pub driver_cache_unknown_turns: i64,
+    #[serde(default)]
     pub driver_provider_thread_id: Option<String>,
     pub note: Option<String>,
+}
+
+impl IngestReport {
+    fn add_driver_usage(&mut self, usage: &Tokens) {
+        self.driver_session_turns += 1;
+        if let Some(input) = usage.input {
+            self.driver_cum_in_tok = self.driver_cum_in_tok.saturating_add(input);
+            if let Some(cached) = usage.cached {
+                self.driver_cum_uncached_in_tok = self.driver_cum_uncached_in_tok
+                    .saturating_add(input - cached.min(input));
+            } else if input > 0 {
+                // Without a cache breakdown the prompt snapshot remains authoritative.
+                self.driver_cache_unknown_turns += 1;
+            }
+        }
+    }
+}
+
+/// End-of-turn advice must not advance trace cursors, reconcile tasks or change fences.
+pub fn driver_snapshot(path: &Path, thread: &str, session: &str) -> Option<IngestReport> {
+    if thread.is_empty() || session.is_empty() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        percent_encode_sqlite_ro_uri(&path.canonicalize().ok()?),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_provider_turns
+         WHERE thread_id=?1 AND provider_thread_id=?2 AND ?2=(
+            SELECT provider_thread_id FROM orchestration_v2_projection_provider_turns
+            WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1)
+         ORDER BY ordinal DESC, rowid DESC"
+    ).ok()?;
+    let mut rows = stmt.query(params![thread, session]).ok()?;
+    let mut report = IngestReport::default();
+    while let Some(row) = rows.next().ok()? {
+        let payload: Option<String> = row.get(0).ok()?;
+        let usage = Tokens::from_payload(payload.as_deref().unwrap_or_default());
+        report.add_driver_usage(&usage);
+        if !report.prompt_known && let Some(n) = usage.prompt.filter(|n| *n > 0) {
+            report.driver_last_prompt_tok = n;
+            report.prompt_known = true;
+        }
+    }
+    (report.prompt_known || report.driver_cum_uncached_in_tok > 0).then_some(report)
 }
 
 pub fn ingest_t3_trace(
@@ -112,10 +163,7 @@ pub fn ingest_t3_trace(
             continue;
         }
         let usage = Tokens::from_payload(&turn.payload);
-        report.driver_session_turns += 1;
-        report.driver_cum_in_tok = report
-            .driver_cum_in_tok
-            .saturating_add(usage.input.unwrap_or_default());
+        report.add_driver_usage(&usage);
         let key = (turn.ordinal, turn.rowid);
         if let Some(prompt) = usage.prompt.filter(|n| *n > 0)
             && last_driver_key.is_none_or(|last| key > last)
@@ -591,6 +639,21 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn repeated_cache_reads_are_not_new_driver_input() {
+        let mut report = IngestReport::default();
+        for counts in [
+            json!({"inputTokens":5282595,"cachedInputTokens":5212672}),
+            json!({"inputTokens":30,"cachedInputTokens":33}),
+            json!({"inputTokens":3000000}),
+        ] {
+            report.add_driver_usage(&Tokens::from_payload(&json!({"turnTokenUsage":counts}).to_string()));
+        }
+        assert_eq!(report.driver_cum_in_tok, 8_282_625);
+        assert_eq!(report.driver_cum_uncached_in_tok, 69_923);
+        assert_eq!(report.driver_cache_unknown_turns, 1);
+    }
+
     struct Fixture {
         temp: PathBuf,
         path: PathBuf,
@@ -914,6 +977,11 @@ mod tests {
         assert_eq!(report.driver_provider_thread_id.as_deref(), Some("pt-new"));
         assert_eq!(report.driver_session_turns, 2);
         assert_eq!(report.driver_cum_in_tok, 50_000);
+        assert_eq!(report.driver_cum_uncached_in_tok, 10_000);
+        let snapshot = driver_snapshot(&fx.path, "driver", "pt-new").unwrap();
+        assert_eq!(snapshot.driver_cum_uncached_in_tok, 10_000);
+        assert!(driver_snapshot(&fx.path, "driver", "pt-old").is_none());
+        assert!(driver_snapshot(&fx.path, "other", "pt-new").is_none());
         assert_eq!(report.driver_last_prompt_tok, 0);
         assert!(!report.prompt_known);
     }

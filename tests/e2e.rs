@@ -452,6 +452,42 @@ fn contract_and_wait_survive_long_history_and_session_change() {
 }
 
 #[test]
+fn shared_receipts_and_adopted_results_survive_context_changes() {
+    let s = Scenario::new();
+    let branch = git(&s.repo, &["branch", "--show-current"]);
+    let task = tool_json(&s.call("ltg_dispatch", json!({"kind":"design","title":"design","objective":"compare"})));
+    let id = &task["attempt_id"];
+    assert!(task["after_launch"].as_str().unwrap().contains("Omit source_worktree"));
+    assert!(task["after_close"].as_str().unwrap().contains("evidence_ref"));
+    for (path, name) in [(&s.home, &branch[..]), (&s.repo, "wrong")] {
+        let bad = s.call("ltg_settle", json!({"action":"bind","attempt_id":id,"task_id":"task",
+            "source_worktree":path,"source_branch":name}));
+        assert_eq!(bad["result"]["isError"], true);
+    }
+    tool_json(&s.call("ltg_settle", json!({"action":"bind","attempt_id":id,"task_id":"task",
+        "session_id":"worker","source_worktree":s.repo,"source_branch":branch})));
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"first"})));
+    assert_eq!(wake["driver"]["delegation"]["active_or_reserved"], 1);
+    assert_eq!(wake["open"]["items"][0]["task_id"], "task");
+    assert_eq!(wake["open"]["items"][0]["session_id"], "worker");
+    let details = tool_json(&s.call("ltg_status", json!({"attempt_id":id})));
+    assert_eq!(details["attempt"]["worktree_state"], "none");
+    assert!(details["attempt"]["worktree_path"].is_null());
+    assert!(s.cli(&s.repo, &["close", id.as_str().unwrap(), "--status", "done", "--summary", "decision"]));
+    for bad in [Value::Null, json!("   ")] {
+        assert!(s.call("ltg_settle", json!({"action":"adopt","attempt_id":id,"evidence_ref":bad}))
+            .to_string().contains("evidence_ref"));
+    }
+    tool_json(&s.call("ltg_settle", json!({"action":"adopt","attempt_id":id,"evidence_ref":"report.md"})));
+    tool_json(&s.call("ltg_settle", json!({"action":"frontier","text":"NEXT verify"})));
+    let next = tool_json(&s.call("ltg_wake", json!({"thread_id":"second"})));
+    assert_eq!(next["frontier"], "NEXT verify");
+    assert_eq!(next["driver"]["delegation"]["active_or_reserved"], 0);
+    assert_eq!(next["recent_outcomes"][0]["evidence_ref"], "report.md");
+    assert_eq!(next["recent_outcomes"][0]["summary"], "decision");
+}
+
+#[test]
 fn failed_and_non_edit_attempts_cannot_clear_drift() {
     let s = Scenario::new();
     s.check("['git','status']");
