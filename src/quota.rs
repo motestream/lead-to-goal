@@ -137,6 +137,10 @@ fn parse_agy(v: &Value) -> Readings {
         let Some(pool @ ("gemini-weekly" | "gemini-5h")) = w["id"].as_str() else {
             continue;
         };
+        // A disabled bucket without a reset is not an active window.
+        if w["disabled"] == true && w["reset_time"].is_null() {
+            continue;
+        }
         let remaining = w["remaining_fraction"]
             .as_f64()
             .filter(|n| (0.0..=1.0).contains(n))
@@ -574,6 +578,21 @@ fn malformed_active_windows_are_not_hidden_by_valid_peers() {
     assert!(
         Antigravity
             .parse(&json!({"command":{"data":{"groups":[{"buckets":[good,broken]}]}}}))
+            .is_err()
+    );
+    // A spent weekly window disables the 5h bucket and omits its reset.
+    let weekly = json!({"id":"gemini-weekly","remaining_fraction":0,"reset_time":common::epoch_secs_to_iso(reset)});
+    let disabled = json!({"id":"gemini-5h","disabled":true,"remaining_fraction":0.7});
+    let parsed = Antigravity
+        .parse(&json!({"command":{"data":{"groups":[{"buckets":[weekly,disabled]}]}}}))
+        .unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].pool, "gemini-weekly");
+    assert_eq!(parsed[0].remaining_pct, 0.);
+    let enabled = json!({"id":"gemini-5h","remaining_fraction":0.7});
+    assert!(
+        Antigravity
+            .parse(&json!({"command":{"data":{"groups":[{"buckets":[weekly,enabled]}]}}}))
             .is_err()
     );
 }
