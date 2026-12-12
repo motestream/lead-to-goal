@@ -475,10 +475,23 @@ pub struct TicketPayload {
     pub created_at: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaEntry {
     pub pool: String,
     pub remaining_pct: f64,
+    #[serde(default)]
     pub reset_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exhausted_until_refresh: bool,
+}
+
+impl QuotaEntry {
+    pub fn is_exhausted_until_refresh(&self) -> bool {
+        self.exhausted_until_refresh && self.remaining_pct <= 0.0 && self.reset_at.is_empty()
+    }
 }

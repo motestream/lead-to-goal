@@ -874,3 +874,170 @@ fn e2e_registered_powershell_check_uses_non_verbatim_cwd() {
     assert!(land["reverified_run_id"].as_i64().is_some(), "land failed: {land}");
     assert!(repo.join("src").join("added.txt").exists());
 }
+
+#[test]
+fn settle_bind_missing_branch_is_invalid_arguments_not_harness_error() {
+    let s = Scenario::new();
+    let disp = tool_json(&s.call(
+        "ltg_dispatch",
+        json!({"kind":"edit","title":"bind guard","objective":"verify missing branch handling"}),
+    ));
+    let id = disp["attempt_id"].as_str().unwrap();
+    let wt = s._tmp.path().join("worker-missing-branch");
+    git(
+        &s.repo,
+        &["worktree", "add", "-b", "real-branch", wt.to_str().unwrap()],
+    );
+
+    let err = s.call(
+        "ltg_settle",
+        json!({
+            "action": "bind",
+            "attempt_id": id,
+            "task_id": "task-1",
+            "source_worktree": wt,
+            "source_branch": "nonexistent-branch"
+        }),
+    );
+    assert_eq!(err["result"]["isError"], true);
+    let msg = err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("invalid_arguments"), "unexpected error: {msg}");
+    assert!(!msg.contains("git_error"), "must not emit git_error: {msg}");
+
+    let doctor_out = Command::new(bin())
+        .args(["doctor", "--json"])
+        .env("LTG_HOME", &s.home)
+        .output()
+        .unwrap();
+    assert!(doctor_out.status.success());
+    let doc: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(
+        doc["issues"].as_array().unwrap().len(),
+        0,
+        "missing branch bind must not record a harness_error: {doc}"
+    );
+}
+
+#[test]
+fn quota_exhausted_until_refresh_without_reset_blocks_route_and_clears_on_refresh() {
+    let s = Scenario::new();
+    let caps = json!({
+        "providers": [
+            {
+                "providerInstanceId": "opencode",
+                "models": ["google-ai-plan/gemini-4-neon", "google-ai-plan/gemini-3.5-flash-lite"]
+            },
+            {
+                "providerInstanceId": "codex",
+                "models": ["gpt-6.3-astra", "gpt-6.2-sol"]
+            }
+        ]
+    });
+    tool_json(&s.call("ltg_wake", json!({"host":"t3","capabilities_json":caps})));
+
+    // Omitting reset_at without explicit status still fails with guidance.
+    let missing_reset = s.call(
+        "ltg_settle",
+        json!({"action":"quota","pool":"google-ai-plan-monthly","remaining_pct":0}),
+    );
+    assert_eq!(missing_reset["result"]["isError"], true);
+    assert!(
+        missing_reset["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exhausted")
+    );
+
+    // Non-zero remaining_pct with status="exhausted" is rejected.
+    let nonzero = s.call(
+        "ltg_settle",
+        json!({"action":"quota","pool":"google-ai-plan-monthly","status":"exhausted","remaining_pct":50}),
+    );
+    assert_eq!(nonzero["result"]["isError"], true);
+
+    // Explicit exhausted status without reset_at succeeds.
+    let ok = tool_json(&s.call(
+        "ltg_settle",
+        json!({"action":"quota","pool":"google-ai-plan-monthly","status":"exhausted"}),
+    ));
+    assert_eq!(ok["ok"], true);
+
+    // Status text shows explicit exhausted-until-refresh instead of unknown (reset).
+    let st = tool_json(&s.call("ltg_status", json!({})));
+    assert!(
+        st["text"]
+            .as_str()
+            .unwrap()
+            .contains("google-ai-plan-monthly exhausted (until refresh,"),
+        "unexpected status text: {}",
+        st["text"]
+    );
+
+    // Doctor does not report google-ai-plan-monthly as unknown or stale.
+    let doctor_out = Command::new(bin())
+        .args(["doctor", "--json"])
+        .env("LTG_HOME", &s.home)
+        .output()
+        .unwrap();
+    assert!(doctor_out.status.success());
+    let doc: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    let warnings = serde_json::to_string(&doc["repos"]).unwrap();
+    assert!(
+        !warnings.contains("google-ai-plan-monthly"),
+        "explicitly exhausted pool should not warn as unknown/stale: {warnings}"
+    );
+
+    // Explicit route override to the exhausted pool is blocked.
+    let blocked = s.call(
+        "ltg_dispatch",
+        json!({
+            "kind": "edit",
+            "title": "blocked route",
+            "objective": "verify exhausted pool sheds route",
+            "override_model": "google-ai-plan/gemini-4-neon",
+            "override_provider": "opencode",
+            "override_reason": "test exhaustion gate"
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], true);
+    assert!(
+        blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("quota_exhausted")
+    );
+
+    // CLI `ltg quota exhaust <pool>` also marks a pool exhausted without reset_at.
+    assert!(s.cli(&s.repo, &["quota", "exhaust", "gemini-weekly"]));
+    let st2 = tool_json(&s.call("ltg_status", json!({})));
+    assert!(
+        st2["text"]
+            .as_str()
+            .unwrap()
+            .contains("gemini-weekly exhausted (until refresh,")
+    );
+
+    // Refreshing with a valid future reading clears the exhaustion block.
+    let refreshed = tool_json(&s.call(
+        "ltg_settle",
+        json!({
+            "action": "quota",
+            "pool": "google-ai-plan-monthly",
+            "remaining_pct": 85,
+            "reset_at": "2030-01-01T00:00:00Z"
+        }),
+    ));
+    assert_eq!(refreshed["ok"], true);
+    let allowed = tool_json(&s.call(
+        "ltg_dispatch",
+        json!({
+            "kind": "edit",
+            "title": "restored route",
+            "objective": "verify refreshed pool allows route",
+            "override_model": "google-ai-plan/gemini-4-neon",
+            "override_provider": "opencode",
+            "override_reason": "test recovery after refresh"
+        }),
+    ));
+    assert_eq!(allowed["route"]["model"], "google-ai-plan/gemini-4-neon");
+}

@@ -514,10 +514,11 @@ fn scan_repo_readonly(repo_dir: &Path, models_toml: &str) -> Option<RepoDoctorSu
             .filter(|id| {
                 !entries.iter().any(|e| {
                     e.pool == **id
-                        && crate::common::parse_iso_to_epoch_secs(&e.updated_at)
-                            .is_some_and(|t| now.saturating_sub(t) <= 21600)
-                        && crate::common::parse_iso_to_epoch_secs(&e.reset_at)
-                            .is_some_and(|t| t > now)
+                        && (e.is_exhausted_until_refresh()
+                            || (crate::common::parse_iso_to_epoch_secs(&e.updated_at)
+                                .is_some_and(|t| now.saturating_sub(t) <= 21600)
+                                && crate::common::parse_iso_to_epoch_secs(&e.reset_at)
+                                    .is_some_and(|t| t > now)))
                 })
             })
             .cloned()

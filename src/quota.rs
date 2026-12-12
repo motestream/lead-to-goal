@@ -55,8 +55,13 @@ pub fn write(home: &Path, alias: &str, changes: &[QuotaEntry]) -> LtgResult<()> 
     let _lock = win::lock_file_exclusive(&file.with_extension("lock"))?;
     let mut entries = read(&file)?;
     for q in changes {
+        let valid_reset = if q.exhausted_until_refresh {
+            q.is_exhausted_until_refresh()
+        } else {
+            common::valid_utc(&q.reset_at)
+        };
         if !common::is_valid_id(&q.pool)
-            || !common::valid_utc(&q.reset_at)
+            || !valid_reset
             || !(0.0..=100.0).contains(&q.remaining_pct)
         {
             return Err(LtgError::new(
@@ -85,6 +90,7 @@ fn observation(pool: &str, remaining: f64, reset: u64) -> Option<QuotaEntry> {
         remaining_pct: remaining,
         reset_at: common::epoch_secs_to_iso(reset),
         updated_at: common::utc_now_iso(),
+        exhausted_until_refresh: false,
     })
 }
 
@@ -209,6 +215,7 @@ fn parse_claude(v: &Value, now: u64) -> Readings {
             remaining_pct: 100. - used,
             reset_at: common::epoch_secs_to_iso(reset),
             updated_at: common::epoch_secs_to_iso(now),
+            exhausted_until_refresh: false,
         });
     }
     if !entries.iter().any(|q| q.pool == "claude-weekly") {
@@ -569,4 +576,47 @@ fn malformed_active_windows_are_not_hidden_by_valid_peers() {
             .parse(&json!({"command":{"data":{"groups":[{"buckets":[good,broken]}]}}}))
             .is_err()
     );
+}
+
+#[test]
+fn exhausted_until_refresh_round_trips_and_clears_on_fresh_reading() {
+    let home = std::env::temp_dir().join(format!("quota-exhausted-{}", win::random_hex(8)));
+    let exhausted = QuotaEntry {
+        pool: "google-ai-plan-monthly".into(),
+        remaining_pct: 0.0,
+        reset_at: String::new(),
+        updated_at: "2026-12-12T06:00:00Z".into(),
+        exhausted_until_refresh: true,
+    };
+    write(&home, "desk", std::slice::from_ref(&exhausted)).unwrap();
+    let stored = read(&path(&home, "desk").unwrap()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].is_exhausted_until_refresh());
+
+    // Invalid combinations with exhausted_until_refresh must fail validation.
+    let bad_pct = QuotaEntry {
+        remaining_pct: 5.0,
+        ..exhausted.clone()
+    };
+    assert!(write(&home, "desk", &[bad_pct]).is_err());
+    let bad_reset = QuotaEntry {
+        reset_at: "2030-01-01T00:00:00Z".into(),
+        ..exhausted.clone()
+    };
+    assert!(write(&home, "desk", &[bad_reset]).is_err());
+
+    // A newer valid reading clears exhausted_until_refresh.
+    let fresh = QuotaEntry {
+        pool: "google-ai-plan-monthly".into(),
+        remaining_pct: 92.0,
+        reset_at: "2027-01-12T00:00:00Z".into(),
+        updated_at: "2026-12-13T06:00:00Z".into(),
+        exhausted_until_refresh: false,
+    };
+    write(&home, "desk", &[fresh]).unwrap();
+    let stored = read(&path(&home, "desk").unwrap()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(!stored[0].exhausted_until_refresh);
+    assert_eq!(stored[0].remaining_pct, 92.0);
+    let _ = fs::remove_dir_all(home);
 }

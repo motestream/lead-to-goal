@@ -151,8 +151,8 @@ fn tools_list_schema() -> Value {
             ("epoch",integer()),("generation",integer()),("action",json!({"enum":["land","abandon","park","card","frontier","wait_resolve","quota","report_issue","bind","adopt"]})),
             ("attempt_id",string()),("task_id",string()),("session_id",string()),("model",string()),("provider",string()),("effort",string()),("source_branch",json!({"type":"string","description":"Only for a linked checkout. Supply with source_worktree."})),("source_worktree",json!({"type":"string","description":"Linked worktree path only. Omit both source fields for shared tasks."})),("confirmed_terminal",boolean()),("reason",string()),
             ("failure_mode",string()),("evidence_ref",json!({"type":"string","minLength":1,"description":"Required for adopt and card. Cite the actual report, artifact or verified result."})),("lineage_id",string()),("insight",string()),("reopen_when",string()),
-            ("binds_to",strings()),("model_gen",string()),("text",string()),("wait_id",string()),("status",string()),("resolution",string()),
-            ("pool",string()),("remaining_pct",json!({"type":"number","minimum":0,"maximum":100})),("reset_at",string()),
+            ("binds_to",strings()),("model_gen",string()),("text",string()),("wait_id",string()),("status",json!({"type":"string","description":"For wait_resolve: resolved|cancelled. For quota: use \"exhausted\" (with optional remaining_pct=0 and omitted reset_at) when a host reports exhaustion without a reset timestamp."})),("resolution",string()),
+            ("pool",string()),("remaining_pct",json!({"type":"number","minimum":0,"maximum":100})),("reset_at",json!({"type":"string","description":"Future UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for action=quota; omit with status=\"exhausted\" when no reset timestamp is available."})),
             ("summary",string()),("issue_kind",string()),("detail",json!({"type":"object"}))]),
         tool("ltg_status", "Summarize verification, cost, routing, worktrees, cards, and quotas.", &[], &[("window_days",integer()),("open_offset",json!({"type":"integer","minimum":0})),("include_contract",boolean()),("attempt_id",string())])
     ]})
@@ -429,7 +429,9 @@ fn quota_text(entries: &[QuotaEntry], now: u64) -> String {
                 || "unknown age".into(),
                 |updated| format!("{}m old", now.saturating_sub(updated) / 60),
             );
-            if common::parse_iso_to_epoch_secs(&q.reset_at).is_none_or(|t| t <= now) {
+            if q.is_exhausted_until_refresh() {
+                format!("{} exhausted (until refresh, {age})", q.pool)
+            } else if common::parse_iso_to_epoch_secs(&q.reset_at).is_none_or(|t| t <= now) {
                 format!("{} unknown (reset)", q.pool)
             } else if common::parse_iso_to_epoch_secs(&q.updated_at)
                 .is_none_or(|t| now.saturating_sub(t) > 21600)
@@ -1350,14 +1352,19 @@ fn settle(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) 
                     branch = None;
                 } else if path.is_some() || branch.is_some() {
                     let wt = Path::new(path.as_deref().ok_or_else(|| invalid("source_worktree"))?);
+                    let b = branch.as_deref().ok_or_else(|| invalid("source_branch"))?;
+                    let repo_common = git::git_common_dir(&repo.root)?;
                     if a.isolation != "worktree"
                         || !wt.join(".git").is_file()
-                        || git::git_common_dir(wt)? != git::git_common_dir(&repo.root)?
-                        || git::branch_oid(
-                            &repo.root,
-                            branch.as_deref().ok_or_else(|| invalid("source_branch"))?,
-                        )? != git::head_oid(wt)?
+                        || git::git_common_dir(wt).ok().as_ref() != Some(&repo_common)
                     {
+                        return Err(invalid("linked source worktree"));
+                    }
+                    let branch_oid = git::branch_oid(&repo.root, b)
+                        .map_err(|_| invalid("source_branch (must be an existing local branch)"))?;
+                    let wt_head = git::head_oid(wt)
+                        .map_err(|_| invalid("linked source worktree"))?;
+                    if branch_oid != wt_head {
                         return Err(invalid("linked source worktree"));
                     }
                 }
@@ -1465,33 +1472,70 @@ fn settle(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) 
                 Ok(json!({"ok":true,"changed":changed}))
             }
             "quota" => {
-                let remaining_pct = args["remaining_pct"].as_f64().filter(|v| (0.0..=100.0).contains(v))
-                    .ok_or_else(|| invalid("remaining_pct"))?;
                 let pool = required(args, "pool")?;
-                let reset_at = required(args, "reset_at")?;
-                if !common::valid_utc(reset_at)
-                    || common::parse_iso_to_epoch_secs(reset_at)
-                        .is_none_or(|t| t <= common::unix_now_secs())
-                    || !common::is_valid_id(pool)
-                {
-                    return Err(invalid("pool or UTC reset_at"));
+                if !common::is_valid_id(pool) {
+                    return Err(invalid("pool"));
                 }
+                let explicit_exhausted = match optional(args, "status").as_deref() {
+                    None => false,
+                    Some("exhausted" | "exhausted_until_refresh") => true,
+                    Some(_) => return Err(invalid("status (use \"exhausted\" or omit)")),
+                };
+                let reset_raw = optional(args, "reset_at").filter(|s| !s.trim().is_empty());
+                let entry = if explicit_exhausted && reset_raw.is_none() {
+                    match args.get("remaining_pct") {
+                        None | Some(Value::Null) => {}
+                        Some(v) if v.as_f64() == Some(0.0) => {}
+                        Some(_) => {
+                            return Err(invalid("remaining_pct (must be 0 when status is exhausted)"));
+                        }
+                    }
+                    QuotaEntry {
+                        pool: pool.into(),
+                        remaining_pct: 0.0,
+                        reset_at: String::new(),
+                        updated_at: common::utc_now_iso(),
+                        exhausted_until_refresh: true,
+                    }
+                } else {
+                    let remaining_pct = if explicit_exhausted {
+                        match args.get("remaining_pct") {
+                            None | Some(Value::Null) => 0.0,
+                            Some(v) if v.as_f64() == Some(0.0) => 0.0,
+                            Some(_) => {
+                                return Err(invalid("remaining_pct (must be 0 when status is exhausted)"));
+                            }
+                        }
+                    } else {
+                        args["remaining_pct"]
+                            .as_f64()
+                            .filter(|v| (0.0..=100.0).contains(v))
+                            .ok_or_else(|| invalid("remaining_pct"))?
+                    };
+                    let reset_at = reset_raw.ok_or_else(|| {
+                        invalid("UTC reset_at (or pass status=\"exhausted\" without reset_at)")
+                    })?;
+                    if !common::valid_utc(&reset_at)
+                        || common::parse_iso_to_epoch_secs(&reset_at)
+                            .is_none_or(|t| t <= common::unix_now_secs())
+                    {
+                        return Err(invalid("pool or UTC reset_at"));
+                    }
+                    QuotaEntry {
+                        pool: pool.into(),
+                        remaining_pct,
+                        reset_at,
+                        updated_at: common::utc_now_iso(),
+                        exhausted_until_refresh: false,
+                    }
+                };
                 if let Some(alias) = meta(tx, "quota_profile")?.as_str() {
-                    crate::quota::write(
-                        &repo.home,
-                        alias,
-                        &[QuotaEntry {
-                            pool: pool.into(),
-                            remaining_pct,
-                            reset_at: reset_at.into(),
-                            updated_at: common::utc_now_iso(),
-                        }],
-                    )?;
+                    crate::quota::write(&repo.home, alias, &[entry])?;
                     return Ok(json!({"ok":true,"profile":alias}));
                 }
                 let mut entries = quotas(tx)?;
                 entries.retain(|q| q.pool != pool);
-                entries.push(QuotaEntry { pool: pool.into(), remaining_pct, reset_at: reset_at.into(), updated_at: common::utc_now_iso() });
+                entries.push(entry);
                 db::set_meta(tx, "quotas", &json!(entries))?;
                 Ok(json!({"ok":true}))
             }

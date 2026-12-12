@@ -41,6 +41,7 @@ const USAGE: &str = "usage: ltg <command>
   quota use <alias|local> [--cwd <dir>]
   quota refresh <alias> [--monitor]
   quota set <pool> <rem_pct> <reset_iso> [--cwd <dir>]
+  quota exhaust <pool> [--cwd <dir>]
   wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]
   doctor [--since-ack] [--ack] [--json]
   models check
@@ -173,8 +174,14 @@ fn repo_layout(cwd: &Path) -> LtgResult<RepoLayout> {
 }
 
 fn quota_set(cwd: &Path, pool: &str, pct: f64, reset_at: &str) -> LtgResult<String> {
+    if reset_at.eq_ignore_ascii_case("exhausted") {
+        if pct != 0.0 {
+            return Err(LtgError::new("usage", "exhausted status requires rem_pct 0"));
+        }
+        return quota_exhaust(cwd, pool);
+    }
     if !(0.0..=100.0).contains(&pct) || common::parse_iso_to_epoch_secs(reset_at).is_none() {
-        return Err(LtgError::new("usage", "need rem_pct in 0..=100 and reset as YYYY-MM-DDTHH:MM:SSZ"));
+        return Err(LtgError::new("usage", "need rem_pct in 0..=100 and reset as YYYY-MM-DDTHH:MM:SSZ (or use `quota exhaust <pool>`)"));
     }
     let fence = db::get_fence(&db::open_state_db(&repo_layout(cwd)?.state_db)?)?;
     pretty(&mcp::handle_tool_call(
@@ -182,6 +189,17 @@ fn quota_set(cwd: &Path, pool: &str, pct: f64, reset_at: &str) -> LtgResult<Stri
         &json!({
             "cwd": cwd, "epoch": fence.epoch, "generation": fence.generation,
             "action": "quota", "pool": pool, "remaining_pct": pct, "reset_at": reset_at,
+        }),
+    )?)
+}
+
+fn quota_exhaust(cwd: &Path, pool: &str) -> LtgResult<String> {
+    let fence = db::get_fence(&db::open_state_db(&repo_layout(cwd)?.state_db)?)?;
+    pretty(&mcp::handle_tool_call(
+        "ltg_settle",
+        &json!({
+            "cwd": cwd, "epoch": fence.epoch, "generation": fence.generation,
+            "action": "quota", "pool": pool, "status": "exhausted",
         }),
     )?)
 }
@@ -461,10 +479,14 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 )
             })())
         }
+        "quota" if rest.first().is_some_and(|s| s == "exhaust") => {
+            let o = opts(&rest[1..], &["--cwd"], &[], 1)?;
+            report(cwd_of(&o).and_then(|cwd| quota_exhaust(&cwd, &o.positional[0])))
+        }
         "quota" => {
             let o = opts(rest, &["--cwd"], &[], 4)?;
             let [verb, pool, pct, reset] = &o.positional[..] else {
-                return Err("usage: quota set <pool> <rem_pct> <reset_iso>".into());
+                return Err("usage: quota set <pool> <rem_pct> <reset_iso> | quota exhaust <pool>".into());
             };
             if verb != "set" {
                 return Err(format!("unknown quota command {verb}"));

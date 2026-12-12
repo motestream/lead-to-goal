@@ -772,6 +772,11 @@ fn evaluate_model_pools(
             worst_band = worst_band.max(PoolBand::Unknown);
             continue;
         };
+        if q.is_exhausted_until_refresh() {
+            min_headroom = min_headroom.min(0.0);
+            worst_band = worst_band.max(PoolBand::Empty);
+            continue;
+        }
         let window_days = catalog
             .pools
             .get(pool_name)
@@ -1336,6 +1341,7 @@ mod tests {
             remaining_pct: pct,
             reset_at: epoch_secs_to_iso(reset),
             updated_at: epoch_secs_to_iso(updated),
+            exhausted_until_refresh: false,
         }
     }
 
@@ -1890,5 +1896,86 @@ mod tests {
         .unwrap();
         assert_eq!(d_t3.effort_value, "high");
         assert!(d_t3.effort_capped);
+    }
+
+    #[test]
+    fn exhausted_until_refresh_blocks_pool_without_reset_timestamp() {
+        let now = 1_800_000_000;
+        let caps = json!({
+            "providers": [
+                {
+                    "providerInstanceId": "opencode",
+                    "models": [
+                        "google-ai-plan/gemini-4-neon",
+                        "google-ai-plan/gemini-3.5-flash-lite"
+                    ]
+                },
+                {
+                    "providerInstanceId": "codex",
+                    "models": ["gpt-6.3-astra", "gpt-6.2-sol"]
+                }
+            ]
+        });
+        let exhausted = vec![
+            QuotaEntry {
+                pool: "google-ai-plan-monthly".into(),
+                remaining_pct: 0.0,
+                reset_at: String::new(),
+                // Even well beyond 6h staleness, explicit exhausted_until_refresh remains Empty.
+                updated_at: epoch_secs_to_iso(now - 48 * 3600),
+                exhausted_until_refresh: true,
+            },
+            make_quota("codex-weekly", 80.0, now + 302_400, now),
+        ];
+
+        let mut req = base_req("edit");
+        req.stakes = Stakes::High;
+        req.stakes_reason = Some("monthly allowance exhaustion test".into());
+        let d = select_route(
+            DEFAULT_MODELS_TOML,
+            &req,
+            Some(&caps),
+            &exhausted,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_ne!(d.provider_instance, "opencode");
+        assert_eq!(d.provider_instance, "codex");
+
+        // Explicit override on the exhausted pool is also rejected.
+        let mut ov = base_req("edit");
+        ov.override_model = Some("google-ai-plan/gemini-4-neon".into());
+        ov.override_provider = Some("opencode".into());
+        ov.override_reason = Some("explicit check".into());
+        assert_eq!(
+            select_route(
+                DEFAULT_MODELS_TOML,
+                &ov,
+                Some(&caps),
+                &exhausted,
+                &HashMap::new(),
+                now,
+            )
+            .unwrap_err()
+            .code,
+            "quota_exhausted"
+        );
+
+        // Once refreshed with a fresh valid reading, the pool becomes eligible again.
+        let refreshed = vec![
+            make_quota("google-ai-plan-monthly", 90.0, now + 1_296_000, now),
+            make_quota("codex-weekly", 80.0, now + 302_400, now),
+        ];
+        let d_refreshed = select_route(
+            DEFAULT_MODELS_TOML,
+            &ov,
+            Some(&caps),
+            &refreshed,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_refreshed.model, "google-ai-plan/gemini-4-neon");
     }
 }

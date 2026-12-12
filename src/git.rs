@@ -420,7 +420,10 @@ where
     }
     let source_ref = format!("refs/heads/{source_branch}");
     if let Some(wt) = &source_worktree {
-        if git_common_dir(wt)? != git_common_dir(repo_root)? || git_toplevel(wt)? != *wt {
+        let repo_common = git_common_dir(repo_root)?;
+        if git_common_dir(wt).ok().as_ref() != Some(&repo_common)
+            || git_toplevel(wt).ok().as_ref() != Some(wt)
+        {
             return Err(LtgError::new(
                 "worktree_mismatch",
                 "source does not belong to this repository",
@@ -458,8 +461,18 @@ where
             format!("target branch worktree is dirty: {}", wt.display()),
         ));
     }
-    let old_oid = branch_oid(repo_root, target_branch)?;
-    let src_oid = branch_oid(repo_root, source_branch)?;
+    let old_oid = branch_oid(repo_root, target_branch).map_err(|_| {
+        LtgError::new(
+            "branch_not_found",
+            format!("target branch {target_branch:?} does not exist"),
+        )
+    })?;
+    let src_oid = branch_oid(repo_root, source_branch).map_err(|_| {
+        LtgError::new(
+            "branch_not_found",
+            format!("source branch {source_branch:?} does not exist"),
+        )
+    })?;
     if expected_source_oid.is_some_and(|oid| oid != src_oid) {
         return Err(LtgError::new(
             "source_moved",
@@ -512,7 +525,7 @@ where
             "configure checks.fast and run ltg trust",
         ));
     }
-    if branch_oid(repo_root, source_branch)? != src_oid
+    if branch_oid(repo_root, source_branch).ok().as_deref() != Some(src_oid.as_str())
         || head_oid(integrate)? != candidate_oid
         || !is_worktree_clean(integrate)?
     {
@@ -530,7 +543,7 @@ where
             format!("target branch worktree is dirty: {}", wt.display()),
         ));
     }
-    if branch_oid(repo_root, target_branch)? != old_oid {
+    if branch_oid(repo_root, target_branch).ok().as_deref() != Some(old_oid.as_str()) {
         return Err(LtgError::new(
             "target_moved",
             "target branch moved concurrently; retry land",
@@ -741,9 +754,14 @@ pub fn abandon_worktree(
     if !worktree_path.try_exists()? {
         return park("worktree path missing");
     }
+    let repo_common = git_common_dir(repo_root)?;
+    let normalized = match win::normalize_final_path(worktree_path) {
+        Ok(p) => p,
+        Err(_) => return park("unconfirmed worktree ownership"),
+    };
     if !worktree_path.join(".git").is_file()
-        || git_common_dir(worktree_path)? != git_common_dir(repo_root)?
-        || git_toplevel(worktree_path)? != win::normalize_final_path(worktree_path)?
+        || git_common_dir(worktree_path).ok().as_ref() != Some(&repo_common)
+        || git_toplevel(worktree_path).ok().as_ref() != Some(&normalized)
     {
         return park("unconfirmed worktree ownership");
     }
@@ -753,7 +771,9 @@ pub fn abandon_worktree(
     if let Some(ignored) = has_non_disposable_ignored(worktree_path)? {
         return park(&format!("worktree has non-disposable ignored path: {ignored}"));
     }
-    let head = head_oid(worktree_path)?;
+    let Ok(head) = head_oid(worktree_path) else {
+        return park("worktree HEAD is unborn or unreadable");
+    };
     let attic_ref = format!("refs/ltg/attic/{attempt_id}");
     run_git_ok(repo_root, &["update-ref", "--no-deref", &attic_ref, &head])?;
     if run_git_ok(repo_root, &["rev-parse", "--verify", &attic_ref])? != head {
