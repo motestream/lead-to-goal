@@ -473,11 +473,12 @@ fn reconcile_orca_agents(
     repo_name: Option<&str>,
     agents: &[OrcaAgentRow],
 ) -> LtgResult<usize> {
-    let open = db::list_attempts_recent(state_conn, 100)?;
+    let open = db::list_attempts_recent(state_conn, usize::MAX)?;
     let mut updated = 0usize;
     let now = utc_now_iso();
     for att in open {
-        if !matches!(att.status.as_str(), "reserved" | "running" | "waiting") {
+        let active = matches!(att.status.as_str(), "reserved" | "running");
+        if (!active && att.t3_thread_id.is_some()) || att.t3_task_id.is_some() {
             continue;
         }
         let exact_tag = format!("[ltg:{repo_short}:{}]", att.id);
@@ -517,29 +518,36 @@ fn reconcile_orca_agents(
         let Some(ag) = by_session.or(by_scoped_id) else {
             continue;
         };
+        if !active {
+            updated += state_conn.execute(
+                "UPDATE attempts SET t3_thread_id=?1 WHERE id=?2 AND t3_thread_id IS NULL",
+                rusqlite::params![ag.session_id, att.id],
+            )?;
+            continue;
+        }
         let new_status = match ag.state.as_str() {
             "working" | "running" => "running",
             "waiting" | "blocked" => "waiting",
+            "failed" | "interrupted" | "cancelled" => "infra_stall",
             "done" | "completed" => "closed",
             _ => att.status.as_str(),
         };
-        let wt_state = if ag.worktree_path.is_some()
-            && att.isolation == "worktree"
-            && att.kind != "review"
-        {
-            "open"
-        } else {
-            att.worktree_state.as_str()
-        };
-        state_conn.execute(
+        let wt_state =
+            if ag.worktree_path.is_some() && att.isolation == "worktree" && att.kind != "review" {
+                "open"
+            } else {
+                att.worktree_state.as_str()
+            };
+        let tx = state_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed=tx.execute(
             "UPDATE attempts
-             SET t3_thread_id = COALESCE(?1, t3_thread_id),
-                 branch_name = COALESCE(?2, branch_name),
-                 worktree_path = COALESCE(?3, worktree_path),
+             SET t3_thread_id = COALESCE(t3_thread_id, ?1),
+                 branch_name = COALESCE(branch_name, ?2),
+                 worktree_path = COALESCE(worktree_path, ?3),
                  worktree_state = ?4,
                  status = ?5,
-                 last_event_at = ?6
-             WHERE id = ?7",
+                 last_event_at = ?6,closed_at=CASE WHEN ?5='closed' THEN COALESCE(closed_at,?6) ELSE closed_at END
+             WHERE id = ?7 AND status IN ('reserved','running') AND (t3_thread_id IS NULL OR t3_thread_id=?1)",
             rusqlite::params![
                 ag.session_id,
                 ag.branch,
@@ -550,7 +558,13 @@ fn reconcile_orca_agents(
                 att.id,
             ],
         )?;
-        updated += 1;
+        if changed > 0 && new_status == "waiting" {
+            let id = db::next_seq_id(&tx, "w")?;
+            tx.execute("INSERT INTO waits(id,attempt_id,kind,label,created_at) VALUES(?1,?2,'human_decision',?3,?4)",
+                rusqlite::params![id,att.id,format!("Orca {}: check blocked worker and resolve",att.id),now])?;
+        }
+        tx.commit()?;
+        updated += changed;
     }
     Ok(updated)
 }

@@ -152,6 +152,10 @@ pub fn parse_iso_to_epoch_secs(s: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + h * 3600 + mi * 60 + sec.min(59))
 }
 
+pub fn valid_utc(s: &str) -> bool {
+    parse_iso_to_epoch_secs(s).is_some_and(|t| epoch_secs_to_iso(t) == s)
+}
+
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -403,16 +407,19 @@ pub fn render_agents_md() -> &'static str {
         "## If your prompt starts with `[ltg:<id>]` (Child Task)\n",
         "- Work directly without spawning subagents. Read only scoped files (and linked `briefs/<id>.md` if needed).\n",
         "- Run tests, builds, and noisy commands via `ltg x` (checks: `ltg x --attempt <id> --check <check_id>`; compound PS: `ltg x --ps1-b64 <utf16le-b64>`). Read spooled output with `ltg slice <sha12>`.\n",
+        "- For reviews report findings and close with --verdict approve|changes_requested --reviewed-hash <assigned_hash>. For waiting set --review-by <UTC> and describe the next check.\n",
         "- Never poll long background jobs. Use English for code comments, commits, and reports unless overridden.\n",
         "- Before exiting, run `ltg close <id> --status done|failed|waiting --summary \"<=10 lines: outcome, file:line, metrics, risks\"`.\n",
         "\n",
         "## Otherwise (Main Driver Thread)\n",
         "- Start each turn with `ltg_wake(cwd, thread_id, current_model, current_effort, driver_mode)`. Use routine for mechanical work, standard by default, strategy for long plans, pivots or difficult decisions. On T3 pass fresh `orchestrator_capabilities` as capabilities_json on startup or refresh_capabilities=true. Orca auto-collects.\n",
+        "- Read the full contract via ltg_status(include_contract=true) when unread. Pass contract_hash only after reading in this session. Follow open pagination before dispatch.\n",
         "- Follow driver.action unless user-pinned. Once work drains, compare and apply driver.t3_thread_configure to self for the next turn, or on Orca handoff use roll_command once, verify delivery and stop. Never interrupt work or launch a second driver on an uncertain result.\n",
         "- Own the final decision. For strategy use design/critical to challenge alternatives, excluding your vendor when available. Record evidence, next gate and revisit condition via ltg_settle(action=frontier).\n",
         "- Pick the highest-leverage move toward `GOAL.md` (first unsupported step or sharpest undecided fork).\n",
-        "- Reserve every delegation via `ltg_dispatch(kind=read|run|edit|experiment|view|review|design, stakes=routine|high|critical, stakes_reason?, attempt?, need?, exclude_vendors?)`; use `stakes=critical` on attempt 0 for project strategy, initial architecture, eval/reward methodology, or milestone gates (`run` never edits tracked files; `review` requires `exclude_vendors`). Dispatch via `delegate_task(mode=\"async\")` on T3 or `orca_worker_start` on Orca, batching independent calls, and wait reactively.\n",
-        "- Land validated work via `ltg_settle(action=\"land\")`; abandon stalled work with `action=\"abandon\"`. Lock resolved failure modes into regression tests first; save optional `cards` only for lessons code cannot enforce.\n",
+        "- Reserve every delegation via `ltg_dispatch(kind=read|run|edit|experiment|view|review|design, stakes=routine|high|critical, stakes_reason?, attempt?, need?, exclude_vendors?)`; use `stakes=critical` on attempt 0 for project strategy, initial architecture, eval/reward methodology, or milestone gates (`run` never edits tracked files; for review supply parent_attempt_id or exclude_vendors). Dispatch via `delegate_task(mode=\"async\")` on T3 or `orca_worker_start` on Orca, batching independent calls, and wait reactively.\n",
+        "- Bind host receipts immediately via ltg_settle(action=bind), reconcile before retry and record scope and isolation_reason for shared work. Require independent review for critical edits.\n",
+        "- Land only closed edits from clean linked worktrees with checks.fast via `ltg_settle(action=\"land\")`; adopt non-code outcomes via action=adopt; abandon stalled work with `action=\"abandon\"`. Lock resolved failure modes into regression tests first; save optional `cards` only for lessons code cannot enforce.\n",
         "- On ROLL_NOW after work drains, roll once via `t3_thread_send(threadId=self, mode=\"queue\", freshContext=true, message=\"ltg wake\")` on T3 or the returned roll_command on Orca. Respect user pins.\n",
         "- For an autonomous goal, save NEXT and a concrete action first in the frontier. Keep working across milestones. At a T3 turn boundary with actionable work, ensure exactly one continuation to self (ltg wake, mode=queue). Check the queue and callbacks first. No loops on errors. Respect pauses, deadlines, completion and human-only blocks. For a guarded T3 driver run ltg guard hold before intentionally yielding without a continuation, and ltg guard resume only when authorized work resumes.\n",
         "- Escalate to the user ONLY for (a) a two-artifact preference/goal ambiguity choice, (b) an unautomatable judgment, or (c) an irreversible external action or `RULES.md` change.\n",

@@ -14,6 +14,13 @@ const PS_ENCODED_CMD_CHAR_LIMIT: usize = 32_767;
 /// for the `powershell.exe` path and the flags in front of the encoded script.
 const PS_ARGV_OVERHEAD: usize = 320;
 const MAX_SUMMARY_BYTES: usize = 4000;
+// Frozen check wrappers can reject an old MCP process during a rolling upgrade.
+// This is a compatibility signal and carries no authorization or secret.
+const CHECK_ENV: &[(&str, &str)] = &[
+    ("PYTHONUTF8", "1"),
+    ("PYTHONIOENCODING", "utf-8"),
+    ("LTG_CHECK_PROTOCOL", "2"),
+];
 const CHILD_ENV: &[(&str, &str)] = &[("PYTHONUTF8", "1"), ("PYTHONIOENCODING", "utf-8")];
 const PS_PREAMBLE: &str = "$ErrorActionPreference = 'Continue'; $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8';";
 // Starts on its own line so a trailing `# comment` in the user script cannot swallow it.
@@ -350,7 +357,7 @@ fn exec_inner(args: ExecArgs) -> LtgResult<i32> {
         &launch.exe,
         &launch.argv,
         &exec_cwd,
-        CHILD_ENV,
+        if launch.check.is_some() { CHECK_ENV } else { CHILD_ENV },
         launch.timeout_s,
         MAX_CAPTURE_BYTES,
     )?;
@@ -387,10 +394,14 @@ fn exec_inner(args: ExecArgs) -> LtgResult<i32> {
                     .map(|a| a.base_oid),
                 None => Some("HEAD".to_string()),
             };
-            run.is_independent = base.is_some_and(|b| {
-                git::check_frozen_globs_untouched(&cwd, &b, &cfg.frozen_check_globs)
-                    .unwrap_or(false)
-            });
+            run.is_independent = cfg
+                .frozen_check_globs
+                .iter()
+                .any(|g| !g.eq_ignore_ascii_case("ltg.toml"))
+                && base.is_some_and(|b| {
+                    git::check_frozen_globs_untouched(&cwd, &b, &cfg.frozen_check_globs)
+                        .unwrap_or(false)
+                });
             run.check_id = Some(cid.clone());
             run.check_def_sha256 = Some(def.def_sha256());
             run.is_holdout = def.is_holdout;
@@ -455,7 +466,7 @@ pub fn run_trusted_check_for_land(
         &resolved_exe,
         argv,
         worktree,
-        CHILD_ENV,
+        CHECK_ENV,
         check_def.timeout_s,
         MAX_CAPTURE_BYTES,
     )?;
@@ -536,7 +547,21 @@ fn clamp_summary(text: &str) -> String {
     format!("{}{MARK}", &text[..end])
 }
 
-pub fn run_close_cli(cwd: &Path, attempt_id: &str, status: &str, summary: Option<&str>, from_path: Option<&Path>) -> i32 {
+#[derive(Default)]
+pub struct CloseEvidence<'a> {
+    pub review_by: Option<&'a str>,
+    pub verdict: Option<&'a str>,
+    pub reviewed_hash: Option<&'a str>,
+}
+
+pub fn run_close_cli(
+    cwd: &Path,
+    attempt_id: &str,
+    status: &str,
+    summary: Option<&str>,
+    from_path: Option<&Path>,
+    proof: CloseEvidence<'_>,
+) -> i32 {
     let close = || -> LtgResult<bool> {
         if !common::is_valid_id(attempt_id) {
             return Err(LtgError::new("invalid_id", "invalid attempt id"));
@@ -550,39 +575,123 @@ pub fn run_close_cli(cwd: &Path, attempt_id: &str, status: &str, summary: Option
         if !layout.state_db.exists() {
             return Err(LtgError::new("no_state_db", "no ltg state for this repository"));
         }
+        let _guard = win::lock_file_exclusive(&layout.root.join("mcp-mutation.lock"))?;
         let mut conn = db::open_state_db(&layout.state_db)?;
         let attempt = db::get_attempt(&conn, attempt_id)?.ok_or_else(|| {
             LtgError::new("unknown_attempt", format!("no attempt '{attempt_id}'"))
         })?;
-        // Persist linked-worktree coordinates ONLY when this attempt owns a worktree.
-        // Shared tasks and reviews closed inside another attempt's checkout must never bind it.
-        let owns_worktree = attempt.isolation == "worktree" && attempt.kind != "review";
-        if owns_worktree
-            && let (Ok(top), Ok(common_dir)) = (git::git_toplevel(cwd), git::git_common_dir(cwd))
-            && top.join(".git").is_file()
-            && !top.starts_with(&common_dir)
+        if proof
+            .review_by
+            .is_some_and(|s| status != "waiting" || !common::valid_utc(s))
         {
-            let branch = git::run_git(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty());
-            let wt_str = top.to_string_lossy().into_owned();
-            let _ = db::with_immediate_tx(&mut conn, |tx| {
-                tx.execute(
-                    "UPDATE attempts
-                     SET worktree_path = COALESCE(worktree_path, ?1),
-                         branch_name = COALESCE(branch_name, ?2),
-                         worktree_state = CASE WHEN worktree_state = 'none' THEN 'open' ELSE worktree_state END
-                     WHERE id = ?3",
-                    rusqlite::params![wt_str, branch, attempt_id],
-                )?;
-                Ok(())
-            });
+            return Err(LtgError::new(
+                "invalid_review_by",
+                "use --status waiting --review-by YYYY-MM-DDTHH:MM:SSZ",
+            ));
+        }
+        if proof.verdict.is_some() || proof.reviewed_hash.is_some() {
+            if attempt.kind != "review"
+                || status != "done"
+                || !matches!(proof.verdict, Some("approve" | "changes_requested"))
+                || text.is_empty()
+                || proof
+                    .reviewed_hash
+                    .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(LtgError::new(
+                    "invalid_verdict",
+                    "review needs done, summary, verdict and reviewed hash",
+                ));
+            }
+            let expected: Option<String> = conn.query_row(
+                "SELECT reviewed_hash FROM evidence WHERE attempt_id=?1",
+                [attempt_id],
+                |r| r.get(0),
+            )?;
+            if expected.as_deref() != proof.reviewed_hash {
+                return Err(LtgError::new(
+                    "review_mismatch",
+                    "use the exact candidate hash from the review brief",
+                ));
+            }
+        }
+        let top = git::git_toplevel(cwd)?;
+        let is_linked = top.join(".git").is_file() && !top.starts_with(git::git_common_dir(cwd)?);
+        let bind = attempt.isolation == "worktree" && attempt.kind != "review" && is_linked;
+        let branch = if bind {
+            let out = git::run_git(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            None
+        };
+        let path = top.to_string_lossy().into_owned();
+        let oid = if attempt.kind == "edit" && status == "done" && bind {
+            if branch.is_none() || !git::is_worktree_clean(&top)? {
+                return Err(LtgError::new(
+                    "unfinished_edit",
+                    "commit changes on your candidate branch before close",
+                ));
+            }
+            Some(git::head_oid(&top)?)
+        } else {
+            None
+        };
+        if bind
+            && (attempt
+                .branch_name
+                .as_ref()
+                .is_some_and(|b| Some(b) != branch.as_ref())
+                || attempt.worktree_path.as_deref().is_some_and(|p| {
+                    win::normalize_final_path(Path::new(p)).ok().as_ref() != Some(&top)
+                }))
+        {
+            return Err(LtgError::new(
+                "worktree_mismatch",
+                "close must run in the assigned worktree",
+            ));
         }
         let mutated = git::has_code_mutation(cwd, &attempt.base_oid).ok();
         let safe_summary = redact::redact_short_label(&clamp_summary(&text), 2000);
-        db::close_attempt_idempotent(&mut conn, attempt_id, status, &safe_summary, mutated)
+        db::with_immediate_tx(&mut conn, |tx| {
+            if matches!(
+                attempt.status.as_str(),
+                "landed" | "abandoned" | "parked" | "cancelled"
+            ) {
+                return Ok(false);
+            }
+            if bind {
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE id!=?1 AND worktree_path=?2 COLLATE NOCASE AND worktree_state='open' AND kind!='review' AND status IN ('reserved','running','closed','waiting'))",rusqlite::params![attempt_id,path],|r|r.get::<_,bool>(0))? {
+                    return Err(LtgError::new("worktree_mismatch","another attempt owns the active worktree"));
+                }
+                tx.execute("UPDATE attempts SET worktree_path=?1,branch_name=?2,worktree_state='open' WHERE id=?3",rusqlite::params![path,branch,attempt_id])?;
+            }
+            if attempt.kind == "edit" {
+                tx.execute(
+                    "INSERT INTO evidence(attempt_id,closed_oid) VALUES(?1,?2)
+                 ON CONFLICT(attempt_id) DO UPDATE SET closed_oid=excluded.closed_oid",
+                    rusqlite::params![attempt_id, oid],
+                )?;
+            }
+            if let Some(verdict) = proof.verdict {
+                let updated=tx.execute("UPDATE evidence SET verdict=?2,findings=?3 WHERE attempt_id=?1 AND (verdict IS NULL OR verdict=?2)",rusqlite::params![attempt_id,verdict,safe_summary])?;
+                if updated == 0 {
+                    return Err(LtgError::new(
+                        "verdict_final",
+                        "request another review for a changed decision",
+                    ));
+                }
+            }
+            db::close_in_tx(
+                tx,
+                attempt_id,
+                status,
+                &safe_summary,
+                mutated,
+                proof.review_by,
+            )
+        })
     };
     match close() {
         Ok(updated) => {

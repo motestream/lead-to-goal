@@ -1,6 +1,6 @@
 use crate::common::{CheckDef, LtgError, LtgResult, RepoLayout, is_valid_id, sha256_hex};
 use crate::win;
-use globset::{Glob, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read};
@@ -117,6 +117,11 @@ pub fn init_repo_if_needed(dir: &Path) -> LtgResult<bool> {
     let inside = run_git(dir, &["rev-parse", "--is-inside-work-tree"])?;
     if !inside.status.success() || git_utf8(&inside.stdout)?.trim() != "true" {
         run_git_ok(dir, &["init", "-b", "main"])?;
+    } else if git_toplevel(dir)? != win::normalize_final_path(dir)? {
+        return Err(LtgError::new(
+            "init_requires_root",
+            "Run ltg init from the intended Git root. A nested directory would modify its parent repository.",
+        ));
     } else if head_oid(dir).is_ok() {
         return Ok(false);
     }
@@ -322,6 +327,23 @@ pub fn compute_tree_hash(cwd: &Path) -> LtgResult<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
+pub fn protected_matcher(patterns: &[String]) -> LtgResult<GlobSet> {
+    let invalid = |e: globset::Error| LtgError::new("invalid_glob", e.to_string());
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        if pattern.trim().is_empty() {
+            return Err(LtgError::new("invalid_glob", "empty protected path"));
+        }
+        builder.add(
+            GlobBuilder::new(&pattern.replace('\\', "/"))
+                .case_insensitive(true)
+                .build()
+                .map_err(invalid)?,
+        );
+    }
+    builder.build().map_err(invalid)
+}
+
 pub fn check_frozen_globs_untouched(
     cwd: &Path,
     base_oid: &str,
@@ -330,12 +352,7 @@ pub fn check_frozen_globs_untouched(
     if frozen_globs.is_empty() {
         return Ok(true);
     }
-    let glob_error = |e: globset::Error| LtgError::new("invalid_glob", e.to_string());
-    let mut builder = GlobSetBuilder::new();
-    for glob in frozen_globs {
-        builder.add(Glob::new(glob).map_err(glob_error)?);
-    }
-    let globs = builder.build().map_err(glob_error)?;
+    let globs = protected_matcher(frozen_globs)?;
     let root = git_toplevel(cwd)?;
     for args in [
         &[
@@ -379,7 +396,8 @@ pub fn land_branch<F>(
     target_branch: &str,
     source_branch: &str,
     source_worktree: Option<&Path>,
-    already_verified_hash: Option<&str>,
+    expected_source_oid: Option<&str>,
+    confirmed_terminal: bool,
     fast_check: Option<(&str, &CheckDef)>,
     protected_globs: &[String],
     mut reverify_fn: F,
@@ -389,8 +407,20 @@ where
 {
     let _lock = win::lock_file_exclusive(&layout.land_lock)?;
     let source_worktree = source_worktree.map(win::normalize_final_path).transpose()?;
+    if source_branch == target_branch {
+        return Err(LtgError::new(
+            "no_change",
+            "source must be a distinct candidate branch",
+        ));
+    }
     let source_ref = format!("refs/heads/{source_branch}");
     if let Some(wt) = &source_worktree {
+        if git_common_dir(wt)? != git_common_dir(repo_root)? || git_toplevel(wt)? != *wt {
+            return Err(LtgError::new(
+                "worktree_mismatch",
+                "source does not belong to this repository",
+            ));
+        }
         let sym = run_git(wt, &["symbolic-ref", "--quiet", "HEAD"])?;
         let actual_ref = if sym.status.code() == Some(0) {
             git_utf8(&sym.stdout)?.trim().to_owned()
@@ -425,6 +455,12 @@ where
     }
     let old_oid = branch_oid(repo_root, target_branch)?;
     let src_oid = branch_oid(repo_root, source_branch)?;
+    if expected_source_oid.is_some_and(|oid| oid != src_oid) {
+        return Err(LtgError::new(
+            "source_moved",
+            "candidate changed since close; close the current revision again",
+        ));
+    }
     let rebased = diff_exit(run_git(
         repo_root,
         &["merge-base", "--is-ancestor", &old_oid, &src_oid],
@@ -444,8 +480,13 @@ where
     let candidate_oid = head_oid(integrate)?;
     enforce_contract_diff(integrate, &old_oid, &candidate_oid, protected_globs)?;
     let candidate_hash = compute_tree_hash(integrate)?;
-    let _ = already_verified_hash;
-    let mut reverified_run_id = None;
+    if !diff_exit(run_git(
+        integrate,
+        &["diff", "--quiet", &old_oid, &candidate_oid, "--"],
+    )?)? {
+        return Err(LtgError::new("no_change", "candidate has no tree changes"));
+    }
+    let reverified_run_id;
     // Always verify inside the clean detached integration worktree to avoid local
     // assume-unchanged index flags or stray ignored helper files masking regressions.
     if let Some((check_id, check_def)) = fast_check {
@@ -460,6 +501,20 @@ where
             ));
         }
         reverified_run_id = Some(result.run_id);
+    } else {
+        return Err(LtgError::new(
+            "missing_fast_check",
+            "configure checks.fast and run ltg trust",
+        ));
+    }
+    if branch_oid(repo_root, source_branch)? != src_oid
+        || head_oid(integrate)? != candidate_oid
+        || !is_worktree_clean(integrate)?
+    {
+        return Err(LtgError::new(
+            "source_moved",
+            "source or integration checkout changed during verification",
+        ));
     }
 
     if let Some(ref wt) = checked_out_wt
@@ -488,6 +543,7 @@ where
     // Cleanup failures after the ref advances must remain recoverable by GC.
     let worktree_state = match source_worktree {
         Some(wt) if win::normalize_final_path(repo_root).is_ok_and(|root| root == wt) => "none",
+        Some(_) if !confirmed_terminal => "pending_gc",
         Some(wt) => remove_worktree(repo_root, &wt),
         None => "none",
     };
@@ -507,21 +563,26 @@ fn enforce_contract_diff(
     candidate_oid: &str,
     protected_globs: &[String],
 ) -> LtgResult<()> {
-    let text = run_git_ok(integrate, &["diff", "--name-only", old_oid, candidate_oid])?;
-    let mut matcher_builder = globset::GlobSetBuilder::new();
-    for pat in protected_globs {
-        if let Ok(glob) = globset::Glob::new(pat) {
-            matcher_builder.add(glob);
-        }
-    }
-    let matcher = matcher_builder.build().ok();
-    for raw in text.lines() {
-        let p = raw.trim().replace('\\', "/");
-        if p.is_empty() {
-            continue;
-        }
-        let is_contract = matches!(p.as_str(), "GOAL.md" | "RULES.md" | "AGENTS.md" | "ltg.toml");
-        let is_protected = matcher.as_ref().is_some_and(|m| m.is_match(&p));
+    let paths = checked_output(
+        integrate,
+        &[
+            "diff",
+            "--name-only",
+            "--no-relative",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            old_oid,
+            candidate_oid,
+            "--",
+        ],
+    )?;
+    let matcher = protected_matcher(protected_globs)?;
+    for p in git_utf8(&paths)?.split_terminator('\0') {
+        let is_contract = ["GOAL.md", "RULES.md", "AGENTS.md", "ltg.toml"]
+            .iter()
+            .any(|name| p.eq_ignore_ascii_case(name));
+        let is_protected = matcher.is_match(p);
         if is_contract || is_protected {
             return Err(LtgError::new(
                 "contract_violation",
@@ -532,7 +593,7 @@ fn enforce_contract_diff(
     Ok(())
 }
 
-fn prepare_integration_worktree(repo_root: &Path, path: &Path, oid: &str) -> LtgResult<()> {
+pub fn prepare_integration_worktree(repo_root: &Path, path: &Path, oid: &str) -> LtgResult<()> {
     let invalid = || {
         LtgError::new(
             "integration_worktree",
@@ -560,20 +621,28 @@ fn prepare_integration_worktree(repo_root: &Path, path: &Path, oid: &str) -> Ltg
                 {
                     return Err(invalid());
                 }
-                let _ = run_git(&expected, &["rebase", "--abort"]);
-                // Detach before resetting, even if someone checked out a branch here.
-                run_git_ok(&expected, &["checkout", "--detach", "--force", "HEAD"])?;
-                run_git_ok(&expected, &["reset", "--hard"])?;
-                run_git_ok(&expected, &["clean", "-fdx", "-e", "target", "-e", "node_modules", "-e", ".venv"])?;
+                if run_git(&expected, &["symbolic-ref", "-q", "HEAD"])?
+                    .status
+                    .code()
+                    != Some(1)
+                    || !is_worktree_clean(&expected)?
+                    || has_non_disposable_ignored(&expected)?.is_some()
+                {
+                    return Err(LtgError::new(
+                        "integration_busy",
+                        "preserve and inspect the non-disposable integration checkout before retrying",
+                    ));
+                }
                 run_git_ok(&expected, &["checkout", "--detach", oid])?;
                 return Ok(());
             }
-            fs::remove_dir_all(&expected)?;
+            if fs::read_dir(&expected)?.next().is_some() {
+                return Err(invalid());
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    run_git_ok(repo_root, &["worktree", "prune", "--expire", "now"])?;
     run_git_ok(
         repo_root,
         &[
@@ -667,6 +736,12 @@ pub fn abandon_worktree(
     if !worktree_path.try_exists()? {
         return park("worktree path missing");
     }
+    if !worktree_path.join(".git").is_file()
+        || git_common_dir(worktree_path)? != git_common_dir(repo_root)?
+        || git_toplevel(worktree_path)? != win::normalize_final_path(worktree_path)?
+    {
+        return park("unconfirmed worktree ownership");
+    }
     if !is_worktree_clean(worktree_path)? {
         return park("worktree has uncommitted or untracked files");
     }
@@ -704,6 +779,12 @@ pub fn gc_pending_worktrees(
                     return Ok("missing");
                 }
                 let path = win::normalize_final_path(path)?;
+                if !path.join(".git").is_file()
+                    || git_common_dir(&path)? != git_common_dir(repo_root)?
+                    || git_toplevel(&path)? != path
+                {
+                    return Ok("unconfirmed_owner");
+                }
                 if !is_worktree_clean(&path)? {
                     return Ok("dirty");
                 }
@@ -790,6 +871,106 @@ mod tests {
             timeout_s: 2,
             is_holdout: false,
         }
+    }
+
+    #[test]
+    fn protects_both_rename_paths_and_rejects_invalid_patterns() {
+        let repo = Repo::new();
+        let root = &repo.root;
+        fs::create_dir(root.join("日本語")).unwrap();
+        for (file, to, blocked) in [
+            ("RULES.md", "docs.txt", true),
+            ("日本語/Goal.md", "other.md", true),
+            ("free.txt", "new.txt", false),
+        ] {
+            let old = commit(root, file, "protected");
+            run_git_ok(root, &["mv", file, to]).unwrap();
+            run_git_ok(root, &["commit", "-m", "rename"]).unwrap();
+            let now = head_oid(root).unwrap();
+            let patterns = ["日本語/GOAL.md".to_owned()];
+            assert_eq!(
+                enforce_contract_diff(root, &old, &now, &patterns).is_err(),
+                blocked
+            );
+            assert_eq!(
+                enforce_contract_diff(root, &now, &old, &patterns).is_err(),
+                blocked
+            );
+            assert!(enforce_contract_diff(root, &old, &now, &["[".into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_changed_verification_and_timed_out_checks() {
+        let repo = Repo::new();
+        let source = repo.source();
+        let main = head_oid(&repo.root).unwrap();
+        commit(&source, "new.txt", "change");
+        for exit_code in [None, Some(1), Some(0)] {
+            let outcome = land_branch(
+                &repo.root,
+                &repo.layout,
+                "main",
+                "source",
+                Some(&source),
+                None,
+                false,
+                Some(("fast", &check())),
+                &[],
+                |wt, _, _| {
+                    let hash = compute_tree_hash(wt)?;
+                    Ok(ReverifyOutcome {
+                        run_id: 7,
+                        exit_code,
+                        pre_hash: hash.clone(),
+                        post_hash: if exit_code == Some(0) {
+                            "changed".into()
+                        } else {
+                            hash
+                        },
+                        is_independent: false,
+                    })
+                },
+            );
+            assert_eq!(outcome.unwrap_err().code, "reverify_failed");
+            assert_eq!(head_oid(&repo.root).unwrap(), main);
+        }
+    }
+
+    #[test]
+    fn refuses_unverified_or_empty_candidates() {
+        let repo = Repo::new();
+        let source = repo.source();
+        let main = head_oid(&repo.root).unwrap();
+        let land = || {
+            land_branch(
+                &repo.root,
+                &repo.layout,
+                "main",
+                "source",
+                Some(&source),
+                None,
+                false,
+                None,
+                &[],
+                |_, _, _| unreachable!(),
+            )
+        };
+        assert_eq!(land().unwrap_err().code, "no_change");
+        commit(&source, "new.txt", "change");
+        assert_eq!(land().unwrap_err().code, "missing_fast_check");
+        assert_eq!(head_oid(&repo.root).unwrap(), main);
+    }
+
+    #[test]
+    fn init_from_nested_directory_cannot_commit_to_parent() {
+        let repo = Repo::new();
+        let before = head_oid(&repo.root).unwrap();
+        let nested = repo.root.join("scratch");
+        let error = init_repo_if_needed(&nested).unwrap_err();
+        assert_eq!(error.code, "init_requires_root");
+        assert_eq!(head_oid(&repo.root).unwrap(), before);
+        assert!(!repo.root.join("GOAL.md").exists());
     }
 
     #[test]
@@ -927,7 +1108,8 @@ mod tests {
             "main",
             "source",
             Some(&source),
-            Some(&hash),
+            Some(&candidate),
+            true,
             Some(("fast", &check())),
             &[],
             |_, _, _| {
@@ -968,6 +1150,7 @@ mod tests {
             "source",
             Some(&source),
             None,
+            true,
             Some(("fast", &check())),
             &[],
             |wt, id, _| {
@@ -1008,9 +1191,19 @@ mod tests {
                 "source",
                 Some(&source),
                 None,
-                None,
+                true,
+                Some(("fast", &check())),
                 &[],
-                |_, _, _| unreachable!(),
+                |wt, _, _| {
+                    let hash = compute_tree_hash(wt)?;
+                    Ok(ReverifyOutcome {
+                        run_id: 1,
+                        exit_code: Some(0),
+                        pre_hash: hash.clone(),
+                        post_hash: hash,
+                        is_independent: false,
+                    })
+                },
             )
         };
         assert_eq!(land().unwrap_err().code, "rebase_conflict");
@@ -1076,6 +1269,7 @@ mod tests {
                 "source",
                 Some(&source),
                 None,
+                true,
                 Some(("fast", &check())),
                 &[],
                 |wt, _, _| {

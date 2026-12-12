@@ -1,4 +1,4 @@
--- ltg (Lead-to-Goal) v2.0 — Reference SQLite WAL Schema (5 core tables)
+-- ltg (Lead-to-Goal) — SQLite WAL schema
 -- Location: %LOCALAPPDATA%\ltg\repos\<repo-id>\state.db (STRICTLY outside the git working tree)
 -- Cross-project sharing is intentionally absent: one database per trusted repository.
 --
@@ -198,3 +198,29 @@ CREATE TABLE IF NOT EXISTS waits (
 
 CREATE INDEX IF NOT EXISTS idx_waits_status_review
     ON waits(status, review_by);
+
+-- Additive side tables preserve prior attempts and allow rolling upgrades.
+CREATE TABLE IF NOT EXISTS evidence (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+    host TEXT, stakes TEXT, isolation_reason TEXT, receipt_json TEXT,
+    closed_oid TEXT, reviewed_hash TEXT, verdict TEXT, findings TEXT,
+    review_required INTEGER NOT NULL DEFAULT 0, extra_run_id INTEGER REFERENCES runs(id),
+    adopted_ref TEXT
+);
+CREATE TABLE IF NOT EXISTS baselines (
+    id INTEGER PRIMARY KEY, previous_oid TEXT, oid TEXT NOT NULL, reason TEXT NOT NULL,
+    run_id INTEGER NOT NULL REFERENCES runs(id), created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turn_usage (
+    host TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+    driver INTEGER NOT NULL, session_id TEXT, prompt_tok INTEGER, input_tok INTEGER,
+    cached_tok INTEGER, cache_write_tok INTEGER, output_tok INTEGER, cw_tok INTEGER,
+    context_limit INTEGER, finished_at TEXT, measured_at TEXT NOT NULL,
+    PRIMARY KEY(host, thread_id, turn_id)
+);
+CREATE INDEX IF NOT EXISTS usage_finished ON turn_usage(finished_at);
+CREATE TABLE IF NOT EXISTS tool_usage (
+    host TEXT NOT NULL, thread_id TEXT NOT NULL, item_id TEXT NOT NULL,
+    big INTEGER NOT NULL, reread INTEGER NOT NULL,
+    PRIMARY KEY(host, thread_id, item_id)
+);

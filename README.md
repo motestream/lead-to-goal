@@ -12,7 +12,7 @@ It works natively with **[T3 Code](https://t3.codes)** and **[Orca](https://orca
 
 - **Zero extra API keys:** All LLM inference runs through your existing T3 Code or Orca subscriptions. `ltg` never reads OAuth tokens or provider API keys.
 - **Per-project isolation:** All durable state lives outside the git working tree in `%LOCALAPPDATA%\ltg\repos\<repo-id>\` (`state.db`, compressed output blobs, worker briefs, one-shot dispatch tickets). No cross-project shared memory DB.
-- **Fresh-context self-rolling:** Instead of letting a main driver thread degrade over hundreds of turns, `ltg_wake` renders a compact (`<= 1,800` tokens) state wakeup from SQLite and signals `ROLL_NOW` so the driver cleanly hands off to a fresh session.
+- **Fresh-context self-rolling:** Instead of letting a main driver thread degrade over hundreds of turns, `ltg_wake` renders a compact state summary (up to 1,800 estimated tokens) from SQLite and signals `ROLL_NOW` so the driver cleanly hands off to a fresh session.
 - **0-LLM serialized landing:** `ltg_settle(action="land")` rebases a candidate branch inside an isolated integration worktree, verifies it did not modify `GOAL.md`/`RULES.md`/`AGENTS.md`/`ltg.toml` or `protected_globs`, re-runs the trusted check, and fast-forward merges with `--no-overwrite-ignore`.
 - **7-verb fitness routing (`models.toml`):** Tasks route by `kind` (`read | run | edit | experiment | view | review | design`), `stakes` (`routine | high | critical`), `attempt` (failure escalation), optional specialty `need` (`cua | vision | science | security | video`), and `exclude_vendors` (enforced on `review` for cross-vendor independence).
 
@@ -78,6 +78,8 @@ my-project/
   ltg.toml     # Trusted checks, protected_globs, roll thresholds
 ```
 
+Before the first edit, configure a deterministic offline `[checks.fast]` in `ltg.toml`. Freeze the verification wrapper and any evaluator files used as fixed criteria. Commit the reviewed settings and run `ltg trust`. See the [2.2 migration and operating guide](docs/operations.md) for approval, recovery, shared quotas and diagnostics.
+
 ### 5. Customize routing (optional)
 
 On first run, `ltg` writes `%LOCALAPPDATA%\ltg\models.toml` from `models.default.toml`. Edit it freely to match the providers and models you subscribe to (single-vendor or multi-vendor catalogs are both supported).
@@ -98,9 +100,9 @@ cargo build --release
 | Tool | Purpose |
 |---|---|
 | `ltg_init` | Initialize `GOAL.md`, `RULES.md`, `AGENTS.md`, `ltg.toml`, and trust the repository |
-| `ltg_wake` | Reconcile host state (T3 or Orca), update generation fence, and return a compact `<=1,800` tok wakeup |
+| `ltg_wake` | Reconcile host state (T3 or Orca), update generation fence, and return a compact summary with paged open work and a separate contract hash |
 | `ltg_dispatch` | Select model/effort via `kind` + `stakes` + `attempt` + `need` + `exclude_vendors`, reserve an attempt, write `briefs/<id>.md` & ticket, and return ready-to-run host args (`delegate_task_args` on T3 / `orca_worker_start` on Orca) |
-| `ltg_settle` | `land` (rebase -> contract diff check -> trusted reverify -> fast-forward merge), `abandon` (preserve in `refs/ltg/attic/<id>`), `park`, `card`, `frontier`, `wait_resolve`, `quota`, `report_issue` |
+| `ltg_settle` | `bind`, `adopt`, `land` (rebase -> contract diff check -> trusted reverify -> fast-forward merge), `abandon` (preserve in `refs/ltg/attic/<id>`), `park`, `card`, `frontier`, `wait_resolve`, `quota`, `report_issue` |
 | `ltg_status` | Summarize verification rate, overrides, worktrees, cards, and quotas |
 
 ## CLI Commands (Workers & Operators)
@@ -115,7 +117,12 @@ ltg x [--attempt <id>] [--check <id>] -- <exe> <args...>
 ltg slice <sha_prefix> [--lines A:B] [--grep RE]
                                             # Read excerpts from compressed output blobs
 ltg close <attempt_id> --status done|failed|waiting --summary "..."
-ltg wt gc [--cwd <dir>] [--apply]           # Garbage-collect pending worktrees
+ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # Garbage-collect pending worktrees
+ltg upgrade [--cwd <dir>] [--apply]
+ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
+ltg reconcile --host t3|orca [--driver-thread <id>]
+ltg quota refresh <alias> [--monitor]
+ltg quota use <alias|local>
 ltg quota set <pool> <rem_pct> <reset_iso>  # Update non-secret quota snapshot
 ltg doctor [--since-ack] [--ack] [--json]   # Inspect harness health & catalog drift
 ltg models check                           # Check T3 manifest & live Orca, notify on changes
@@ -138,7 +145,7 @@ The main session has a separate optional `[driver]` policy. Pass `driver_mode` t
   - `edit` (`worktree`): implement or fix code destined to land
   - `experiment` (`worktree`): hypothesis -> modify -> measure -> report (no merge)
   - `view` (`shared`): screenshots, video frames, charts, UI/GUI analysis
-  - `review` (`shared`): independent verification (**`exclude_vendors` required**)
+  - `review` (`shared`): independent verification (use `parent_attempt_id` to derive the excluded vendor or supply `exclude_vendors` for a standalone review)
   - `design` (`shared`): strategy, initial architecture, math, root-cause analysis
 - **Stakes-based starting tier:** `routine` starts at Rung 1, `high` at Rung 2, and `critical` starts immediately at Rung 3 + 1 effort step (with required `stakes_reason`). Confirmed gate failures escalate via `attempt`; infrastructure stalls retry at the same level on another vendor.
 - **Within-rung selection:** Pool health band (`ok` / `tight` / `reserve` / `empty`, evaluated per pool) -> optional `need` specialty tag (`cua` / `vision` / `science` / `security` / `video`) -> written fitness priority -> 24h peer rotation.

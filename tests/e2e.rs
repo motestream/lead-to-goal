@@ -325,6 +325,257 @@ fn e2e_exec_spool_redaction_slice_and_ps1_exit() {
     assert!(!sliced.contains("supersecretvalue1234567890"));
 }
 
+struct Scenario {
+    _tmp: TempDir,
+    home: PathBuf,
+    repo: PathBuf,
+}
+
+impl Scenario {
+    fn new() -> Self {
+        let tmp = TempDir::new("gate");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let s = Self {
+            _tmp: tmp,
+            home,
+            repo,
+        };
+        tool_json(&s.call(
+            "ltg_init",
+            json!({"goal":"実現したいこと".repeat(1200),"rules":"大切な規則".repeat(900)}),
+        ));
+        s
+    }
+    fn call(&self, name: &str, mut args: Value) -> Value {
+        args["cwd"] = json!(self.repo);
+        if matches!(name, "ltg_dispatch" | "ltg_settle") {
+            args["epoch"] = json!(1);
+            args["generation"] = json!(1);
+        }
+        mcp_round_trip(&self.home,&[json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})])[0].clone()
+    }
+    fn cli(&self, path: &Path, args: &[&str]) -> bool {
+        Command::new(bin())
+            .args(args)
+            .current_dir(path)
+            .env("LTG_HOME", &self.home)
+            .env("LTG_DISABLE_WEBHOOK", "1")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+    fn check(&self, cmd: &str) {
+        let file = self.repo.join("ltg.toml");
+        let base = fs::read_to_string(&file).unwrap();
+        fs::write(file,format!("{}\n[checks.fast]\ncmd = {cmd}\ntimeout_s = 2\n[checks.extra]\ncmd=['git','status']\n",base.split("[checks.fast]").next().unwrap())).unwrap();
+        git(&self.repo, &["commit", "-am", "register checks"]);
+        assert!(self.cli(&self.repo, &["trust"]));
+    }
+}
+
+#[test]
+fn contract_and_wait_survive_long_history_and_session_change() {
+    let s = Scenario::new();
+    let req = json!({"kind":"read","title":"external","objective":"condition"});
+    let a = tool_json(&s.call("ltg_dispatch", req.clone()));
+    assert_eq!(s.call("ltg_dispatch", req)["result"]["isError"], true);
+    assert!(s.cli(
+        &s.repo,
+        &[
+            "close",
+            a["attempt_id"].as_str().unwrap(),
+            "--status",
+            "waiting",
+            "--summary",
+            "評価結果を確認",
+            "--review-by",
+            "2030-01-01T00:00:00Z"
+        ]
+    ));
+    let db = fs::read_dir(s.home.join("repos"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("state.db");
+    let c = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = c
+        .prepare("SELECT name FROM pragma_table_info('attempts')")
+        .unwrap();
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for i in 1..=125 {
+        let vals = cols
+            .iter()
+            .map(|k| match k.as_str() {
+                "id" | "client_request_id" => format!("'copy{i}'"),
+                "status" if i <= 100 => "'closed'".into(),
+                "status" => "'reserved'".into(),
+                _ => k.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        c.execute(
+            &format!("INSERT INTO attempts SELECT {vals} FROM attempts WHERE id='a0001'"),
+            [],
+        )
+        .unwrap();
+    }
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"first"})));
+    assert_eq!(wake["contract_unread"], true);
+    assert!(wake["wakeup_estimated_tokens"].as_u64().unwrap() <= 1800);
+    assert_eq!(wake["open"]["items"][0]["condition"], "評価結果を確認");
+    assert_eq!(wake["open"]["next_offset"], 20);
+    let rest = tool_json(&s.call("ltg_status", json!({"open_offset":20})));
+    assert_eq!(rest["items"].as_array().unwrap().len(), 6);
+    let full = tool_json(&s.call("ltg_status", json!({"include_contract":true})));
+    assert!(
+        full["contract"]
+            .as_str()
+            .unwrap()
+            .contains(&"大切な規則".repeat(900))
+    );
+    for (id, expected) in [("first", false), ("second", true)] {
+        let next = tool_json(&s.call(
+            "ltg_wake",
+            json!({"thread_id":id,"contract_hash":full["contract_hash"]}),
+        ));
+        assert_eq!(next["contract_unread"], expected);
+    }
+}
+
+#[test]
+fn failed_and_non_edit_attempts_cannot_clear_drift() {
+    let s = Scenario::new();
+    s.check("['git','status']");
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    for (kind, status) in [
+        ("edit", "failed"),
+        ("experiment", "done"),
+        ("design", "done"),
+    ] {
+        let a = tool_json(&s.call(
+            "ltg_dispatch",
+            json!({"kind":kind,"title":"test","objective":"test"}),
+        ));
+        let id = a["attempt_id"].as_str().unwrap();
+        assert!(s.cli(
+            &s.repo,
+            &["close", id, "--status", status, "--summary", "outcome"]
+        ));
+        assert!(
+            s.call("ltg_settle", json!({"action":"land","attempt_id":id}))
+                .to_string()
+                .contains("not_landable")
+        );
+        if kind != "edit" {
+            tool_json(&s.call(
+                "ltg_settle",
+                json!({"action":"adopt","attempt_id":id,"evidence_ref":"report"}),
+            ));
+        }
+        assert_eq!(
+            tool_json(&s.call("ltg_status", json!({})))["drift_detected"],
+            true
+        );
+    }
+    assert!(!s.cli(
+        &s.repo,
+        &["baseline", "--expect-oid", "bad", "--reason", "audit"]
+    ));
+    assert!(s.cli(
+        &s.repo,
+        &["baseline", "--expect-oid", &head, "--reason", "audit"]
+    ));
+    let report = tool_json(&s.call("ltg_status", json!({})));
+    assert_eq!(report["drift_detected"], false);
+    assert_eq!(report["metrics"]["landings"]["verified_self_test"], 0);
+    assert_eq!(git(&s.repo, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn fast_cannot_be_replaced_and_approval_is_bound_to_exact_tree() {
+    let s = Scenario::new();
+    s.check("['git','ls-files','--error-unmatch','required.txt']");
+    let parent=tool_json(&s.call("ltg_dispatch",json!({"kind":"edit","title":"gate","objective":"test","require_review":true,"check_id":"extra"})));
+    let id = parent["attempt_id"].as_str().unwrap();
+    let land = || s.call("ltg_settle", json!({"action":"land","attempt_id":id}));
+    assert!(land().to_string().contains("not_landable"));
+    let wt = s._tmp.path().join("worker");
+    git(
+        &s.repo,
+        &["worktree", "add", "-b", "candidate", wt.to_str().unwrap()],
+    );
+    tool_json(&s.call("ltg_settle",json!({"action":"bind","attempt_id":id,"task_id":"task","session_id":"worker","source_worktree":wt,"source_branch":"candidate"})));
+    assert_eq!(
+        s.call(
+            "ltg_settle",
+            json!({"action":"bind","attempt_id":id,"task_id":"wrong"})
+        )["result"]["isError"],
+        true
+    );
+    let main = git(&s.repo, &["rev-parse", "HEAD"]);
+    let change = |file: &str| {
+        fs::write(wt.join(file), "ok").unwrap();
+        git(&wt, &["add", file]);
+        git(&wt, &["commit", "-m", "worker"]);
+        assert!(s.cli(&wt, &["close", id, "--status", "done", "--summary", "done"]));
+        assert!(land().to_string().contains("review_required"));
+    };
+    let review = |verdict: &str| {
+        let rev = tool_json(&s.call(
+            "ltg_dispatch",
+            json!({"kind":"review","parent_attempt_id":id,"title":"gate","objective":"review"}),
+        ));
+        assert_ne!(
+            rev["route"]["underlying_vendor"],
+            parent["route"]["underlying_vendor"]
+        );
+        assert!(s.cli(
+            &s.repo,
+            &[
+                "close",
+                rev["attempt_id"].as_str().unwrap(),
+                "--status",
+                "done",
+                "--summary",
+                "results",
+                "--verdict",
+                verdict,
+                "--reviewed-hash",
+                rev["review_hash"].as_str().unwrap()
+            ]
+        ));
+    };
+    change("initial.txt");
+    assert!(s.call("ltg_dispatch",json!({"kind":"review","parent_attempt_id":id,"title":"bad","objective":"bad","exclude_vendors":["codex"]})).to_string().contains("invalid_vendor"));
+    review("changes_requested");
+    assert!(land().to_string().contains("review_blocked"));
+    review("approve");
+    assert!(land().to_string().contains("reverify_failed"));
+    assert_eq!(main, git(&s.repo, &["rev-parse", "HEAD"]));
+    change("required.txt");
+    review("approve");
+    let landed = tool_json(&land());
+    assert_eq!(landed["verify_class"], "verified_independent");
+    assert!(landed["extra_run_id"].is_number());
+    assert!(wt.exists());
+    assert!(land().to_string().contains("attempt_already_settled"));
+    let record = tool_json(&s.call("ltg_status", json!({"attempt_id":id})));
+    assert_eq!(record["proof"]["test_exit"], 0);
+    assert_eq!(
+        record["proof"]["checked_tree"],
+        record["proof"]["reviewed_tree"]
+    );
+}
+
 #[test]
 fn e2e_merge_queue_rebase_reverify_and_dirty_abandon_park() {
     let tmp = TempDir::new("land");
@@ -385,10 +636,14 @@ fn e2e_merge_queue_rebase_reverify_and_dirty_abandon_park() {
     }
 
     // Land a1 through the serial merge queue.
-    let land = tool_json(&mcp_round_trip(
-        &home,
-        &[json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ltg_settle","arguments":{"cwd":repo_str,"epoch":1,"generation":1,"action":"land","attempt_id":a1,"source_branch":"wt/a1","source_worktree":wt1.to_string_lossy()}}})],
-    )[0]);
+    let land = tool_json(
+        &mcp_round_trip(
+            &home,
+            &[
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ltg_settle","arguments":{"cwd":repo_str,"epoch":1,"generation":1,"action":"land","confirmed_terminal":true,"attempt_id":a1,"source_branch":"wt/a1","source_worktree":wt1.to_string_lossy()}}}),
+            ],
+        )[0],
+    );
     assert_eq!(land["rebased"], true);
     assert!(land["reverified_run_id"].as_i64().is_some());
     assert!(repo.join("feature.txt").exists());

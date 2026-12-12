@@ -2,7 +2,7 @@ use crate::common::{LtgResult, is_valid_id, utc_now_iso};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -19,6 +19,8 @@ pub struct IngestReport {
     pub attempts_updated: usize,
     pub driver_session_turns: i64,
     pub driver_last_prompt_tok: i64,
+    #[serde(default)]
+    pub prompt_known: bool,
     pub driver_cum_in_tok: i64,
     #[serde(default)]
     pub driver_provider_thread_id: Option<String>,
@@ -59,19 +61,26 @@ pub fn ingest_t3_trace(
         .unwrap_or_default();
     let open_task_ids: Vec<String> = {
         let mut stmt = state_conn.prepare(
-            "SELECT t3_task_id FROM attempts
-             WHERE status IN ('reserved', 'running') AND t3_task_id IS NOT NULL
-             ORDER BY created_at DESC LIMIT 64",
+            "SELECT a.t3_task_id FROM attempts a LEFT JOIN evidence e ON e.attempt_id=a.id
+             WHERE a.t3_task_id IS NOT NULL AND COALESCE(e.host,'t3')='t3' AND
+             (a.status IN ('reserved', 'running') OR json_extract(e.receipt_json,'$.terminal') IS NOT 1)
+             ORDER BY a.created_at DESC",
         )?;
         stmt.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let children=state_conn.prepare("SELECT t3_thread_id FROM attempts WHERE t3_thread_id IS NOT NULL AND t3_task_id IS NOT NULL")?
+        .query_map([],|row| row.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+    let repo_id =
+        crate::db::get_meta(state_conn, "repo_id")?.and_then(|v| v.as_str().map(str::to_string));
     let mut report = IngestReport::default();
     let batch = match read_trace(
         &path,
         &cursor,
         driver_thread_id,
         &open_task_ids,
+        children,
+        repo_id.as_deref(),
         &mut report.schema_drift,
     ) {
         Ok(batch) => batch,
@@ -79,17 +88,7 @@ pub fn ingest_t3_trace(
     };
     report.subagents_seen = batch.subagents.iter().filter(|s| !s.reconcile_only).count();
     report.turns_seen = batch.turns.len();
-    let mut tokens = HashMap::<&str, Tokens>::new();
-    let mut counters = HashMap::<&str, (i64, i64)>::new();
-    for turn in &batch.turns {
-        let usage = Tokens::from_payload(&turn.payload);
-        tokens.entry(&turn.thread).or_default().add(usage);
-    }
-    let driver_source: &[ProviderTurn] = if !batch.driver_turns.is_empty() {
-        &batch.driver_turns
-    } else {
-        &batch.turns
-    };
+    let driver_source = &batch.turns;
     let latest_driver_session: Option<&str> = driver_thread_id.and_then(|dtid| {
         driver_source
             .iter()
@@ -114,32 +113,18 @@ pub fn ingest_t3_trace(
         }
         let usage = Tokens::from_payload(&turn.payload);
         report.driver_session_turns += 1;
-        report.driver_cum_in_tok = report.driver_cum_in_tok.saturating_add(usage.input);
+        report.driver_cum_in_tok = report
+            .driver_cum_in_tok
+            .saturating_add(usage.input.unwrap_or_default());
         let key = (turn.ordinal, turn.rowid);
-        if usage.input > 0 && last_driver_key.is_none_or(|last| key > last) {
-            report.driver_last_prompt_tok = usage.input;
+        if let Some(prompt) = usage.prompt.filter(|n| *n > 0)
+            && last_driver_key.is_none_or(|last| key > last)
+        {
+            report.driver_last_prompt_tok = prompt;
+            report.prompt_known = true;
             last_driver_key = Some(key);
         }
     }
-    for item in &batch.items {
-        let (big_stdout, policy_reread) = counters.entry(&item.thread).or_default();
-        if item.kind == "command_execution" && item.payload.len() > 20_480 {
-            *big_stdout += 1;
-        }
-        if matches!(item.kind.as_str(), "file_search" | "dynamic_tool")
-            && [
-                "CORE_PLAYBOOK.md",
-                "MODEL_ROSTER",
-                "ORCHESTRATOR.md",
-                "STATE.md",
-            ]
-            .iter()
-            .any(|name| item.payload.contains(name))
-        {
-            *policy_reread += 1;
-        }
-    }
-
     let tx = state_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let repo_id: Option<String> = tx
         .query_row("SELECT value_json FROM meta WHERE key = 'repo_id'", [], |row| row.get::<_, String>(0))
@@ -198,36 +183,81 @@ pub fn ingest_t3_trace(
             updated.insert(id?);
         }
     }
-    {
-        let mut write_tokens = tx.prepare_cached(
-            "UPDATE attempts SET uncached_in_tok = ?2, cached_in_tok = ?3, billed_out_tok = ?4, cw_tok = ?5
-             WHERE t3_thread_id = ?1 AND (uncached_in_tok, cached_in_tok, billed_out_tok, cw_tok) <> (?2, ?3, ?4, ?5)
-             RETURNING id",
-        )?;
-        for (thread, total) in tokens {
-            for id in write_tokens.query_map(
-                params![
-                    thread,
-                    total.uncached,
-                    total.cached,
-                    total.output,
-                    total.weighted
-                ],
-                |row| row.get(0),
-            )? {
-                updated.insert(id?);
-            }
+    // Host evidence is separate from the requested route. Never copy prompts or results.
+    for agent in &batch.subagents {
+        let payload: Value = serde_json::from_str(&agent.payload).unwrap_or_default();
+        let model = &payload["modelSelection"];
+        let task = payload["id"].as_str().unwrap_or(&agent.id);
+        let actual = payload["status"].as_str().unwrap_or(&agent.status);
+        let owned:Option<(String,String,String,String,String)>=tx.query_row(
+            "SELECT id,provider_instance,model,effort_key,effort_value FROM attempts WHERE t3_task_id=?1",
+            [task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let Some((id, provider, expected, key, effort)) = owned else {
+            continue;
+        };
+        let actual_provider = model["instanceId"]
+            .as_str()
+            .or_else(|| payload["providerInstanceId"].as_str());
+        let actual_model = model["model"]
+            .as_str()
+            .or_else(|| payload["model"].as_str());
+        let actual_effort = model["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["id"] == key)
+            .and_then(|o| o["value"].as_str());
+        let mismatch = actual_provider.is_some_and(|v| v != provider)
+            || actual_model.is_some_and(|v| v != expected)
+            || actual_effort.is_some_and(|v| v != effort);
+        let mut receipt = serde_json::json!({"task_id":task,"host_status":actual,"terminal":matches!(actual,"completed"|"failed"|"interrupted"|"cancelled"),
+            "observed_provider":actual_provider,"observed_model":actual_model,"observed_effort":actual_effort,"mismatch":mismatch});
+        receipt.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        tx.execute("INSERT INTO evidence(attempt_id,host,receipt_json) VALUES(?1,'t3',?2) ON CONFLICT(attempt_id)
+          DO UPDATE SET receipt_json=json_patch(COALESCE(receipt_json,'{}'),excluded.receipt_json) WHERE COALESCE(host,'t3')='t3'",params![id,receipt.to_string()])?;
+    }
+    let mut owned=tx.prepare("SELECT t3_thread_id FROM attempts WHERE t3_thread_id IS NOT NULL AND t3_task_id IS NOT NULL")?
+        .query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+    if let Some(d) = driver_thread_id {
+        owned.insert(d.to_string());
+    }
+    let now = utc_now_iso();
+    let mut affected = HashSet::new();
+    for t in &batch.turns {
+        if !owned.contains(&t.thread) {
+            continue;
         }
-        let mut write_counts = tx.prepare_cached(
-            "UPDATE attempts SET big_stdout_cnt = ?2, policy_reread_cnt = ?3
-             WHERE t3_thread_id = ?1 AND (big_stdout_cnt, policy_reread_cnt) <> (?2, ?3) RETURNING id",
-        )?;
-        for (thread, (big_stdout, policy_reread)) in counters {
-            for id in write_counts
-                .query_map(params![thread, big_stdout, policy_reread], |row| row.get(0))?
-            {
-                updated.insert(id?);
-            }
+        let v = Tokens::from_payload(&t.payload);
+        let changed=tx.prepare_cached("INSERT INTO turn_usage(host,thread_id,turn_id,driver,session_id,prompt_tok,input_tok,cached_tok,cache_write_tok,output_tok,cw_tok,context_limit,finished_at,measured_at)
+        VALUES('t3',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        ON CONFLICT(host,thread_id,turn_id) DO UPDATE SET prompt_tok=excluded.prompt_tok,input_tok=excluded.input_tok,cached_tok=excluded.cached_tok,
+        cache_write_tok=excluded.cache_write_tok,output_tok=excluded.output_tok,cw_tok=excluded.cw_tok,context_limit=excluded.context_limit,finished_at=excluded.finished_at,measured_at=excluded.measured_at
+        WHERE (excluded.input_tok IS NOT NULL OR input_tok IS NULL)
+        AND (prompt_tok,input_tok,cached_tok,cache_write_tok,output_tok,context_limit,finished_at) IS NOT
+        (excluded.prompt_tok,excluded.input_tok,excluded.cached_tok,excluded.cache_write_tok,excluded.output_tok,excluded.context_limit,excluded.finished_at)")?
+        .execute(params![t.thread,t.id,Some(t.thread.as_str())==driver_thread_id,t.provider_thread,v.prompt,v.input,v.cached,v.created,v.output,v.weighted,v.limit,t.finished,now])?;
+        if changed > 0 {
+            affected.insert(t.thread.clone());
+        }
+    }
+    for item in &batch.items {
+        if !owned.contains(&item.thread) {
+            continue;
+        }
+        let changed=tx.prepare_cached("INSERT INTO tool_usage VALUES('t3',?1,?2,?3,?4)
+          ON CONFLICT(host,thread_id,item_id) DO UPDATE SET big=excluded.big,reread=excluded.reread WHERE big!=excluded.big OR reread!=excluded.reread")?
+          .execute(params![item.thread,item.id,item.big,item.reread])?;
+        if changed > 0 {
+            affected.insert(item.thread.clone());
+        }
+    }
+    for thread in affected {
+        let mut stmt=tx.prepare_cached("UPDATE attempts SET
+          (uncached_in_tok,cached_in_tok,cache_create_tok,billed_out_tok,cw_tok)=(SELECT COALESCE(SUM(MAX(input_tok-COALESCE(cached_tok,0),0)),0),COALESCE(SUM(cached_tok),0),COALESCE(SUM(cache_write_tok),0),COALESCE(SUM(output_tok),0),COALESCE(SUM(cw_tok),0) FROM turn_usage WHERE host='t3' AND thread_id=?1),
+          (tool_calls,big_stdout_cnt,policy_reread_cnt)=(SELECT COUNT(*),COALESCE(SUM(big),0),COALESCE(SUM(reread),0) FROM tool_usage WHERE host='t3' AND thread_id=?1)
+          WHERE t3_thread_id=?1 RETURNING id")?;
+        for id in stmt.query_map([thread], |r| r.get::<_, String>(0))? {
+            updated.insert(id?);
         }
     }
     if let Some(last) = batch.subagents.iter().rfind(|a| !a.reconcile_only) {
@@ -276,6 +306,8 @@ struct Subagent {
 }
 
 struct ProviderTurn {
+    id: String,
+    finished: Option<String>,
     rowid: i64,
     thread: String,
     provider_thread: String,
@@ -285,15 +317,16 @@ struct ProviderTurn {
 
 struct TurnItem {
     thread: String,
-    kind: String,
-    payload: String,
+    id: String,
+    big: bool,
+    reread: bool,
 }
 
 #[derive(Default)]
 struct TraceBatch {
     subagents: Vec<Subagent>,
     turns: Vec<ProviderTurn>,
-    driver_turns: Vec<ProviderTurn>,
+
     items: Vec<TurnItem>,
 }
 
@@ -302,6 +335,8 @@ fn read_trace(
     cursor: &Cursor,
     driver_thread_id: Option<&str>,
     open_task_ids: &[String],
+    mut threads: HashSet<String>,
+    repo_id: Option<&str>,
     drift: &mut Vec<String>,
 ) -> rusqlite::Result<TraceBatch> {
     let conn = Connection::open_with_flags(
@@ -384,6 +419,29 @@ fn read_trace(
             }
         }
     }
+    if let Some(id) = driver_thread_id {
+        threads.insert(id.into());
+    }
+    for agent in &batch.subagents {
+        if repo_id.is_some_and(|rid| {
+            !agent.payload.contains(rid)
+                && !agent
+                    .payload
+                    .contains(&format!("ltg-{}-", &rid[..rid.len().min(8)]))
+        }) && !open_task_ids.contains(&agent.id)
+        {
+            continue;
+        }
+        if let Some(id) = &agent.child {
+            threads.insert(id.clone());
+        }
+        if let Ok(payload) = serde_json::from_str::<Value>(&agent.payload)
+            && let Some(id) = payload["childThreadId"].as_str()
+        {
+            threads.insert(id.to_owned());
+        }
+    }
+    let scope = serde_json::to_string(&threads).unwrap_or_default();
     if has_columns(
         &conn,
         TURNS,
@@ -405,38 +463,22 @@ fn read_trace(
             "''"
         };
         let mut stmt = conn.prepare(&format!(
-            "SELECT rowid, thread_id, {ptid_expr}, ordinal, COALESCE(payload_json, '')
-             FROM orchestration_v2_projection_provider_turns ORDER BY rowid DESC LIMIT 500"
+            "SELECT rowid, thread_id, {ptid_expr}, ordinal, COALESCE(payload_json,''), provider_turn_id, completed_at
+             FROM orchestration_v2_projection_provider_turns WHERE thread_id IN (SELECT value FROM json_each(?1))"
         ))?;
         batch.turns = stmt
-            .query_map([], |row| {
+            .query_map([&scope], |row| {
                 Ok(ProviderTurn {
                     rowid: row.get(0)?,
                     thread: row.get(1)?,
                     provider_thread: row.get(2)?,
                     ordinal: row.get(3)?,
                     payload: row.get(4)?,
+                    id: row.get(5)?,
+                    finished: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        if let Some(dtid) = driver_thread_id {
-            let mut dstmt = conn.prepare(&format!(
-                "SELECT rowid, thread_id, {ptid_expr}, ordinal, COALESCE(payload_json, '')
-                 FROM orchestration_v2_projection_provider_turns
-                 WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 200"
-            ))?;
-            batch.driver_turns = dstmt
-                .query_map(params![dtid], |row| {
-                    Ok(ProviderTurn {
-                        rowid: row.get(0)?,
-                        thread: row.get(1)?,
-                        provider_thread: row.get(2)?,
-                        ordinal: row.get(3)?,
-                        payload: row.get(4)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-        }
     }
     if has_columns(
         &conn,
@@ -452,15 +494,19 @@ fn read_trace(
         drift,
     )? {
         let mut stmt = conn.prepare(
-            "SELECT thread_id, type, COALESCE(payload_json, '')
-             FROM orchestration_v2_projection_turn_items ORDER BY rowid DESC LIMIT 500",
+            "SELECT thread_id,turn_item_id,
+             type='command_execution' AND length(CAST(COALESCE(payload_json,'') AS BLOB))>20480,
+             type IN ('file_search','dynamic_tool') AND COALESCE((instr(payload_json,'CORE_PLAYBOOK.md') OR instr(payload_json,'MODEL_ROSTER') OR instr(payload_json,'ORCHESTRATOR.md') OR instr(payload_json,'STATE.md')),0)
+             FROM orchestration_v2_projection_turn_items WHERE thread_id IN (SELECT value FROM json_each(?1))
+             AND type IN ('command_execution','dynamic_tool','file_search','file_change','web_search')"
         )?;
         batch.items = stmt
-            .query_map([], |row| {
+            .query_map([&scope], |r| {
                 Ok(TurnItem {
-                    thread: row.get(0)?,
-                    kind: row.get(1)?,
-                    payload: row.get(2)?,
+                    thread: r.get(0)?,
+                    id: r.get(1)?,
+                    big: r.get(2)?,
+                    reread: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -498,42 +544,40 @@ fn attempt_marker(prompt: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct Tokens {
-    input: i64,
-    uncached: i64,
-    cached: i64,
-    output: i64,
-    weighted: i64,
+    prompt: Option<i64>,
+    limit: Option<i64>,
+    input: Option<i64>,
+    cached: Option<i64>,
+    created: Option<i64>,
+    output: Option<i64>,
+    weighted: Option<i64>,
 }
-
 impl Tokens {
-    fn add(&mut self, other: Self) {
-        self.uncached = self.uncached.saturating_add(other.uncached);
-        self.cached = self.cached.saturating_add(other.cached);
-        self.output = self.output.saturating_add(other.output);
-        self.weighted = self.weighted.saturating_add(other.weighted);
-    }
-
     fn from_payload(payload: &str) -> Self {
-        let payload: Value = serde_json::from_str(payload).unwrap_or_default();
-        let usage = payload
-            .get("tokenUsage")
-            .filter(|value| value.is_object())
-            .or_else(|| payload.get("turnTokenUsage"))
-            .unwrap_or(&Value::Null);
-        let token = |key: &str| usage[key].as_i64().unwrap_or_default().max(0);
-        let input = token("inputTokens");
-        let cached = token("cachedInputTokens");
-        let uncached = input.saturating_sub(cached).max(0);
-        let output = token("outputTokens")
-            .max(token("reasoningOutputTokens"))
-            .max(token("reasoningTokens"));
-        let weighted = uncached
-            .saturating_add(cached / 10)
-            .saturating_add(output.saturating_mul(5));
+        let data: Value = serde_json::from_str(payload).unwrap_or_default();
+        let snapshot = &data["tokenUsage"];
+        let total = &data["turnTokenUsage"];
+        let count = |v: &Value| v.as_i64().filter(|n| *n >= 0);
+        let prompt = count(&snapshot["inputTokens"]);
+        let limit = count(&snapshot["maxTokens"]);
+        let input = count(&total["inputTokens"]);
+        let cached = count(&total["cachedInputTokens"]);
+        let created = count(&total["cacheCreationTokens"]);
+        let output = count(&total["outputTokens"])
+            .max(count(&total["reasoningOutputTokens"]))
+            .max(count(&total["reasoningTokens"]));
+        let weighted = input.zip(output).map(|(n, out)| {
+            let cache = cached.unwrap_or_default().min(n);
+            (n - cache)
+                .saturating_add(cache / 10)
+                .saturating_add(out.saturating_mul(5))
+        });
         Self {
+            prompt,
+            limit,
             input,
-            uncached,
             cached,
+            created,
             output,
             weighted,
         }
@@ -645,7 +689,7 @@ mod tests {
                 "turn-1",
                 "child",
                 1,
-                json!({"tokenUsage": {
+                json!({"tokenUsage":{"inputTokens":50},"turnTokenUsage": {
                     "inputTokens": 100, "cachedInputTokens": 40, "outputTokens": 20,
                     "reasoningOutputTokens": 12, "usedTokens": 120
                 }}),
@@ -663,7 +707,7 @@ mod tests {
                 "turn-3",
                 "driver",
                 2,
-                json!({"tokenUsage": {"inputTokens": 60}}),
+                json!({"tokenUsage": {"inputTokens": 60},"turnTokenUsage":{"inputTokens":100}}),
             ),
             (
                 "turn-4",
@@ -696,9 +740,18 @@ mod tests {
                 params![id, kind, payload.to_string()],
             ).unwrap();
         }
+        source.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<550)
+        INSERT INTO orchestration_v2_projection_turn_items SELECT 'more'||i,'child','command_execution','completed',NULL,'{}' FROM n;").unwrap();
         drop(source);
 
         let report = fx.ingest();
+        assert_eq!(
+            fx.state
+                .query_row("SELECT COUNT(*) FROM tool_usage", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            554
+        );
         assert!(!report.stale, "{report:?}");
         assert!(report.schema_drift.is_empty());
         assert_eq!(
@@ -715,7 +768,7 @@ mod tests {
                 report.driver_last_prompt_tok,
                 report.driver_cum_in_tok
             ),
-            (2, 60, 85)
+            (2, 60, 100)
         );
         let read_attempt =
             |conn: &Connection, id| {
@@ -861,7 +914,8 @@ mod tests {
         assert_eq!(report.driver_provider_thread_id.as_deref(), Some("pt-new"));
         assert_eq!(report.driver_session_turns, 2);
         assert_eq!(report.driver_cum_in_tok, 50_000);
-        assert_eq!(report.driver_last_prompt_tok, 50_000);
+        assert_eq!(report.driver_last_prompt_tok, 0);
+        assert!(!report.prompt_known);
     }
 
     #[test]

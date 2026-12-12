@@ -195,15 +195,17 @@ impl LadderSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PoolBand {
     Ok = 0,
-    Tight = 1,
-    Reserve = 2,
-    Empty = 3,
+    Unknown = 1,
+    Tight = 2,
+    Reserve = 3,
+    Empty = 4,
 }
 
 impl PoolBand {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Unknown => "unknown",
             Self::Tight => "tight",
             Self::Reserve => "reserve",
             Self::Empty => "empty",
@@ -480,9 +482,16 @@ struct LiveCapabilities {
     /// Per-(provider_instance, model) live effort values advertised by the host
     /// (Orca `models[].efforts` or T3 `models[].options[].values`).
     model_efforts: HashMap<(String, String), Vec<String>>,
+    limits: HashMap<(String, String), usize>,
 }
 
 impl LiveCapabilities {
+    fn exceeds(&self, spec: &ModelSpec, context: usize) -> bool {
+        self.limits
+            .get(&(spec.provider_instance.clone(), spec.id.clone()))
+            .is_some_and(|cap| context > cap.saturating_mul(3) / 4)
+    }
+
     fn allows(&self, provider: &str, model: &str) -> bool {
         self.available.contains(&(provider.to_string(), model.to_string()))
             || self.partial_providers.contains(provider)
@@ -585,6 +594,7 @@ fn extract_live_capabilities(val: &Value) -> Option<LiveCapabilities> {
     let mut available = HashSet::new();
     let mut partial_providers = HashSet::new();
     let mut model_efforts = HashMap::new();
+    let mut limits = HashMap::new();
     let providers = val
         .get("providers")
         .or_else(|| val.pointer("/result/providers"))
@@ -615,6 +625,13 @@ fn extract_live_capabilities(val: &Value) -> Option<LiveCapabilities> {
                             .or_else(|| m.get("id").or_else(|| m.get("model")).and_then(|v| v.as_str()));
                         if let Some(mid) = mid {
                             available.insert((norm_pid.to_string(), mid.to_string()));
+                            if let Some(n) = m["contextWindow"]
+                                .as_u64()
+                                .or_else(|| m["maxContextTokens"].as_u64())
+                                .filter(|v| *v > 0)
+                            {
+                                limits.insert((norm_pid.to_string(), mid.to_string()), n as usize);
+                            }
                             let effs = extract_model_efforts(m);
                             if !effs.is_empty() {
                                 model_efforts.insert((norm_pid.to_string(), mid.to_string()), effs);
@@ -628,6 +645,7 @@ fn extract_live_capabilities(val: &Value) -> Option<LiveCapabilities> {
             available,
             partial_providers,
             model_efforts,
+            limits,
         });
     }
     if let Some(arr) = val.as_array() {
@@ -657,6 +675,7 @@ fn extract_live_capabilities(val: &Value) -> Option<LiveCapabilities> {
             available,
             partial_providers,
             model_efforts,
+            limits,
         });
     }
     None
@@ -720,8 +739,7 @@ pub fn detect_removed_models(models_toml: &str, capabilities_json: &Value) -> Ve
 /// Per-pool conservative health evaluation:
 /// - Within a window, `remaining_pct` only decreases, so a stale reading at <= 3% (`Empty`)
 ///   or <= 10% (`Reserve`) is still enforced conservatively.
-/// - Once `reset_at` has passed, the pool is treated as freshly reset (100%, `Ok`), flagged stale.
-/// - Missing quota rows default to `Ok` with `stale = true`, never disabling other fresh pools.
+/// - Missing, reset and stale healthy readings are unknown. Low readings stay restrictive until reset.
 fn evaluate_model_pools(
     catalog: &ModelsCatalog,
     spec: &ModelSpec,
@@ -736,9 +754,22 @@ fn evaluate_model_pools(
         return (PoolBand::Ok, f64::INFINITY, false);
     }
 
-    for pool_name in &spec.quota_pools {
+    let mut pools = spec.quota_pools.clone();
+    for prefix in ["codex", "gemini"] {
+        let short = format!("{prefix}-5h");
+        if pools.contains(&format!("{prefix}-weekly"))
+            && quotas.iter().any(|q| {
+                q.pool == short
+                    && parse_iso_to_epoch_secs(&q.reset_at).is_some_and(|r| r > now_epoch_secs)
+            })
+        {
+            pools.push(short);
+        }
+    }
+    for pool_name in &pools {
         let Some(q) = quotas.iter().find(|entry| &entry.pool == pool_name) else {
             any_stale = true;
+            worst_band = worst_band.max(PoolBand::Unknown);
             continue;
         };
         let window_days = catalog
@@ -752,7 +783,7 @@ fn evaluate_model_pools(
         };
         let reset_ts = parse_iso_to_epoch_secs(&q.reset_at);
         if reset_ts.is_some_and(|r| now_epoch_secs >= r) {
-            // Window already reset; treat as 100% until refreshed, but flag stale.
+            worst_band = worst_band.max(PoolBand::Unknown);
             any_stale = true;
             min_headroom = min_headroom.min(1.0);
             continue;
@@ -761,6 +792,9 @@ fn evaluate_model_pools(
             any_stale = true;
         }
         let h = match reset_ts {
+            Some(r) if pool_name.ends_with("-5h") => {
+                (q.remaining_pct / 100.0) / ((r - now_epoch_secs) as f64 / 18000.0).clamp(0.05, 1.0)
+            }
             Some(r) => pace_headroom(q.remaining_pct, r, now_epoch_secs, window_days),
             None => (q.remaining_pct.max(0.0) / 100.0).min(1.0),
         };
@@ -769,6 +803,8 @@ fn evaluate_model_pools(
             PoolBand::Empty
         } else if q.remaining_pct <= 10.0 {
             PoolBand::Reserve
+        } else if updated_stale || reset_ts.is_none() {
+            PoolBand::Unknown
         } else if h < 0.75 {
             PoolBand::Tight
         } else {
@@ -911,6 +947,15 @@ fn select(
     }
 
     let catalog = load_catalog(models_toml)?;
+    if req.exclude_vendors.iter().any(|v| {
+        !catalog.models.iter().any(|m| &m.underlying_vendor == v)
+            && !matches!(v.as_str(), "openai" | "anthropic" | "google")
+    }) {
+        return Err(LtgError::new(
+            "invalid_vendor",
+            "exclude_vendors requires underlying vendor names",
+        ));
+    }
     let ladder = if role == "driver" {
         catalog.driver.as_ref()
     } else {
@@ -965,7 +1010,9 @@ fn select(
             ));
         }
         if let Some(ref avail) = available
-            && !avail.allows(&spec.provider_instance, &spec.id)
+            && !avail
+                .available
+                .contains(&(spec.provider_instance.clone(), spec.id.clone()))
         {
             return Err(LtgError::new(
                 "model_unavailable",
@@ -975,7 +1022,12 @@ fn select(
                 ),
             ));
         }
-        if req.est_ctx_tok > (spec.max_ctx * 3) / 4 {
+        if req.est_ctx_tok > spec.max_ctx.saturating_mul(3) / 4
+            || spec.route_ctx_cap.is_some_and(|c| req.est_ctx_tok > c)
+            || available
+                .as_ref()
+                .is_some_and(|a| a.exceeds(spec, req.est_ctx_tok))
+        {
             return Err(LtgError::new(
                 "context_limit_exceeded",
                 format!(
@@ -985,10 +1037,14 @@ fn select(
             ));
         }
         let (band, _, stale) = evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
-        if band == PoolBand::Empty {
+        if band == PoolBand::Empty || (band == PoolBand::Reserve && req.stakes != Stakes::Critical)
+        {
             return Err(LtgError::new(
                 "quota_exhausted",
-                format!("override model {}:{} pool is <=3% (empty)", spec.provider_instance, spec.id),
+                format!(
+                    "override model {}:{} pool is empty or reserved",
+                    spec.provider_instance, spec.id
+                ),
             ));
         }
         let desired = req.override_effort.as_deref().unwrap_or("medium");
@@ -1078,7 +1134,11 @@ fn select(
 
                     if let Some(ref avail) = available
                         && (!avail.allows(&spec.provider_instance, &spec.id)
-                            || (role == "driver" && !avail.available.contains(&(spec.provider_instance.clone(), spec.id.clone()))))
+                            || avail.exceeds(spec, req.est_ctx_tok)
+                            || ((role == "driver" || req.stakes != Stakes::Routine)
+                                && !avail
+                                    .available
+                                    .contains(&(spec.provider_instance.clone(), spec.id.clone()))))
                     {
                         skip_notes.push(format!("{}:{}[unavail]", spec.provider_instance, spec.id));
                         continue;
@@ -1154,9 +1214,8 @@ fn select(
 
         eligible.sort_by_key(|c| {
             (
-                c.band == PoolBand::Reserve,
+                c.band,
                 c.need_miss,
-                c.band == PoolBand::Tight,
                 c.group_index,
                 c.uses_24h,
                 c.peer_index,
@@ -1434,6 +1493,29 @@ mod tests {
                 .model,
             "gemini-4-hydrogen"
         );
+    }
+
+    #[test]
+    fn override_honors_live_context_and_reserves() {
+        let mut req = base_req("edit");
+        req.override_model = Some("gpt-6.2-sol".into());
+        req.override_reason = Some("explicit choice".into());
+        let caps = serde_json::json!({"providers":[{"providerInstanceId":"codex","models":[{"id":"gpt-6.2-sol","contextWindow":475000}]}]});
+        let now = 1_800_000_000;
+        let low = [make_quota("codex-weekly", 5., now + 600, now)];
+        let select = |q: &RouteRequest| {
+            select_route(
+                DEFAULT_MODELS_TOML,
+                q,
+                Some(&caps),
+                &low,
+                &HashMap::new(),
+                now,
+            )
+        };
+        assert_eq!(select(&req).unwrap_err().code, "quota_exhausted");
+        req.est_ctx_tok = 360000;
+        assert_eq!(select(&req).unwrap_err().code, "context_limit_exceeded");
     }
 
     #[test]

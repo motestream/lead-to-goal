@@ -31,12 +31,13 @@ Cost tier is governed by **which rung** a model sits in, not by sorting cheapest
 1. **Upward fallback:** Search `start_rung..=3` across all hard filters (live availability, `est_ctx_tok <= 0.75 * max_ctx`, `route_ctx_cap`, `exclude_vendors`, pool band). Only `routine` tasks may degrade downward if upward rungs are exhausted.
 2. **Per-pool health bands:** Evaluated independently per quota pool using its actual `window_days` (`7` or `30`):
    - `ok`: `remaining > 10%` and pace headroom `h >= 0.75`
+   - `unknown` means missing, reset or older than six hours. Low readings remain restrictive until reset.
    - `tight`: `remaining > 10%` and `h < 0.75` (spills over to an `ok` candidate)
    - `reserve`: `3% < remaining <= 10%` (admits `critical` tasks only)
    - `empty`: `remaining <= 3%` (hard stop)
    Stale readings enforce `reserve`/`empty` conservatively without disabling other fresh pools.
 3. **Specialty tags (`need`):** Optional closed-vocabulary soft preference (`cua`, `vision`, `science`, `security`, `video`) that promotes matching specialists inside the rung.
-4. **Sort key:** `(reserve, need_miss, tight, rung_group_index, uses_24h, peer_index, instance_index)`. Equal-priority peers (`a@eff | b@eff`) rotate cleanly via `uses_24h`.
+4. **Sort key:** `(pool_band, need_miss, rung_group_index, uses_24h, peer_index, instance_index)`. Equal-priority peers (`a@eff | b@eff`) rotate cleanly via `uses_24h`.
 
 ## 4. Main session and decision ownership
 
@@ -48,7 +49,7 @@ The optional top-level `[driver]` uses the same provider, quota, context and liv
 | `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Astra 6.3 high | Neon high, Fable 5.2 high |
 | `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Astra 6.3 xhigh | Fable 5.2 xhigh, Neon xhigh |
 
-If Astra 6.3 is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag or an open top-rung design also selects strategy. Quota inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
+If Astra 6.3 is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag or an open top-rung design also selects strategy. Quota profiles support [automatic refresh](operations.md). Manual inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
 
 The driver owns the final decision. It should request a `design` worker with `stakes=critical` and a concrete reason before settling a long plan, pivot, major evaluation change or contested decision. Exclude the **actual author's** underlying vendor to get an independent alternative when available. Compare assumptions, disconfirming evidence and cost of reversal. Save the choice, next measurable gate and trigger for reopening in `ltg_settle(action="frontier")`. Use `review` for independent verification of a concrete claim. Small, reversible sequencing stays with the driver.
 
@@ -60,7 +61,7 @@ Supply `current_model` and `current_effort` at wake. Respect explicit user choic
 
 ## 5. Keeping the catalog current
 
-Every wake checks a per-project, per-host catalog revision. On T3, refresh `capabilities_json` on a fresh session, a changed catalog or T3 manifest, or after 30 minutes. Honor host limits on capability calls. Orca queries its installed agents on wake. A dispatch returns the revision and refresh flag too. A stale inventory suppresses driver switches and removal reports. `ltg doctor` shows inventory freshness separately from unresolved issues.
+Every wake checks a per-project, per-host catalog revision. On T3, refresh `capabilities_json` on a fresh session, a changed catalog or T3 manifest, or after 30 minutes. Honor host limits on capability calls. Orca queries its installed agents on wake. A dispatch returns the revision and refresh flag too. A stale inventory suppresses driver switches and removal reports. High, critical and explicit model requests require a fresh inventory and confirmed model ID. The 75% context check uses the lower of the catalog, live host and recently observed T3 limits. An explicit model must also fit the routing cap and quota reserve. `ltg doctor` shows inventory freshness separately from unresolved issues.
 
 For idle monitoring, optionally schedule `ltg models check` under your own account every five minutes. It compares the local T3 manifest's current model list with the previous observation and checks Orca for live additions/removals. The first T3 check establishes a baseline. A null host is unavailable. Changes produce a deduplicated local issue and use the existing maintenance webhook if configured. This command never starts a driver. The manifest is a hint only. Confirm actual capabilities before changing the catalog. Reports can lag host inventory updates or an offline PC.
 

@@ -9,6 +9,7 @@ mod guard;
 pub mod hook;
 pub mod mcp;
 pub mod orca;
+pub mod quota;
 pub mod redact;
 pub mod route;
 pub mod runner;
@@ -24,18 +25,23 @@ const USAGE: &str = "usage: ltg <command>
   mcp
   init [--cwd <dir>] (--goal <text> | --goal-file <p>) (--rules <text> | --rules-file <p>)
   trust [--cwd <dir>]
+  upgrade [--cwd <dir>] [--apply]
   guard enable --project <id> --thread <id> [--cwd <dir>]
   guard hold|resume|alert [--cwd <dir>]
   guard status|scan|pending
+  baseline [--cwd <dir>] --expect-oid <oid> --reason <text>
+  reconcile [--cwd <dir>] --host t3|orca [--driver-thread <id>]
   status [--cwd <dir>] [--days <n>] [--json]
   x [--timeout <s>] [--check <id>] [--attempt <id>] [--cwd <dir>] (--ps1-b64 <b64> | -- <exe> <args...>)
   slice <sha_prefix> [--cwd <dir>] [--lines A:B] [--grep RE] [-C <n>]
-  close <attempt_id> [--cwd <dir>] [--status done|failed|waiting] [--summary <text>] [--from <path>]
+  close <attempt_id> [--cwd <dir>] [--status done|failed|waiting] [--summary <text>] [--from <path>] [--review-by <utc>] [--verdict approve|changes_requested --reviewed-hash <hash>]
   hook --harness <claude|codex|antigravity> [--shadow]
   install [--harness claude] [--shadow] [--no-trigger] [--exe <path>]
   uninstall [--harness claude]
+  quota use <alias|local> [--cwd <dir>]
+  quota refresh <alias> [--monitor]
   quota set <pool> <rem_pct> <reset_iso> [--cwd <dir>]
-  wt gc [--cwd <dir>] [--apply]
+  wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]
   doctor [--since-ack] [--ack] [--json]
   models check
   models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
@@ -180,12 +186,24 @@ fn quota_set(cwd: &Path, pool: &str, pct: f64, reset_at: &str) -> LtgResult<Stri
     )?)
 }
 
-fn wt_gc(cwd: &Path, apply: bool) -> LtgResult<String> {
-    let mut conn = db::open_state_db(&repo_layout(cwd)?.state_db)?;
+fn wt_gc(cwd: &Path, apply: bool, confirmed: Option<&str>) -> LtgResult<String> {
+    if apply && confirmed.is_none() {
+        return Err(LtgError::new(
+            "unconfirmed",
+            "confirm host completion with --confirmed-terminal <attempt_id>",
+        ));
+    }
+    let layout = repo_layout(cwd)?;
+    let _guard = win::lock_file_exclusive(&layout.root.join("mcp-mutation.lock"))?;
+    let mut conn = db::open_state_db(&layout.state_db)?;
     let repo_root = git::git_toplevel(cwd)?;
     let candidates: Vec<db::AttemptSummary> = db::list_attempts_recent(&conn, 10_000)?
         .into_iter()
-        .filter(|a| a.worktree_state == "pending_gc" && a.worktree_path.is_some())
+        .filter(|a| {
+            confirmed.is_none_or(|id| id == a.id)
+                && a.worktree_state == "pending_gc"
+                && a.worktree_path.is_some()
+        })
         .collect();
     if candidates.is_empty() {
         return Ok("no pending_gc worktrees".into());
@@ -295,6 +313,30 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     .and_then(|v| pretty(&v)),
             )
         }
+        "upgrade" => {
+            let o = opts(rest, &["--cwd"], &["--apply"], 0)?;
+            report(cwd_of(&o).and_then(|cwd| mcp::upgrade(&cwd, o.has("--apply"))))
+        }
+        "baseline" => {
+            let o = opts(rest, &["--cwd", "--expect-oid", "--reason"], &[], 0)?;
+            report(cwd_of(&o).and_then(|cwd| {
+                mcp::baseline(
+                    &cwd,
+                    o.get("--expect-oid").unwrap_or_default(),
+                    o.get("--reason").unwrap_or_default(),
+                )
+            }))
+        }
+        "reconcile" => {
+            let o = opts(rest, &["--cwd", "--host", "--driver-thread"], &[], 0)?;
+            report(cwd_of(&o).and_then(|cwd| {
+                mcp::reconcile(
+                    &cwd,
+                    orca::HostKind::parse(o.get("--host").unwrap_or_default())?,
+                    o.get("--driver-thread"),
+                )
+            }))
+        }
         "init" => {
             let o = opts(
                 rest,
@@ -340,14 +382,38 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             runner::run_slice_cli(&cwd, &o.positional[0], o.get("--lines"), o.get("--grep"), context)
         }
         "close" => {
-            let o = opts(rest, &["--cwd", "--status", "--summary", "--from"], &[], 1)?;
+            let o = opts(
+                rest,
+                &[
+                    "--cwd",
+                    "--status",
+                    "--summary",
+                    "--from",
+                    "--review-by",
+                    "--verdict",
+                    "--reviewed-hash",
+                ],
+                &[],
+                1,
+            )?;
             let status = o.get("--status").unwrap_or("done");
             if !["done", "failed", "waiting"].contains(&status) {
                 return Err(format!("invalid --status {status}"));
             }
             let cwd = cwd_of(&o).map_err(|e| e.to_string())?;
             let from = o.get("--from").map(Path::new);
-            runner::run_close_cli(&cwd, &o.positional[0], status, o.get("--summary"), from)
+            runner::run_close_cli(
+                &cwd,
+                &o.positional[0],
+                status,
+                o.get("--summary"),
+                from,
+                runner::CloseEvidence {
+                    review_by: o.get("--review-by"),
+                    verdict: o.get("--verdict"),
+                    reviewed_hash: o.get("--reviewed-hash"),
+                },
+            )
         }
         "hook" => {
             // Exit 1, not 2: a mistyped hook registration must not block every tool call.
@@ -375,6 +441,26 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             let harness = o.get("--harness").unwrap_or("claude");
             report(hook::run_uninstall_cli(harness))
         }
+        "quota" if rest.first().is_some_and(|s| s == "refresh") => {
+            let o = opts(&rest[1..], &[], &["--monitor"], 1)?;
+            report(
+                common::ltg_home_dir().and_then(|h| {
+                    pretty(&quota::refresh(&h, &o.positional[0], o.has("--monitor"))?)
+                }),
+            )
+        }
+        "quota" if rest.first().is_some_and(|s| s == "use") => {
+            let o = opts(&rest[1..], &["--cwd"], &[], 1)?;
+            report((|| {
+                let layout = repo_layout(&cwd_of(&o)?)?;
+                let _guard = win::lock_file_exclusive(&layout.root.join("mcp-mutation.lock"))?;
+                quota::select(
+                    &db::open_state_db(&layout.state_db)?,
+                    &common::ltg_home_dir()?,
+                    &o.positional[0],
+                )
+            })())
+        }
         "quota" => {
             let o = opts(rest, &["--cwd"], &[], 4)?;
             let [verb, pool, pct, reset] = &o.positional[..] else {
@@ -387,11 +473,14 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             report(cwd_of(&o).and_then(|cwd| quota_set(&cwd, pool, pct, reset)))
         }
         "wt" => {
-            let o = opts(rest, &["--cwd"], &["--apply"], 1)?;
+            let o = opts(rest, &["--cwd", "--confirmed-terminal"], &["--apply"], 1)?;
             if o.positional[0] != "gc" {
                 return Err(format!("unknown wt command {}", o.positional[0]));
             }
-            report(cwd_of(&o).and_then(|cwd| wt_gc(&cwd, o.has("--apply"))))
+            report(
+                cwd_of(&o)
+                    .and_then(|cwd| wt_gc(&cwd, o.has("--apply"), o.get("--confirmed-terminal"))),
+            )
         }
         "doctor" => {
             let o = opts(rest, &[], &["--since-ack", "--ack", "--json"], 0)?;
@@ -431,9 +520,11 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 pretty(&json!({"ok": true, "issue_id": id}))
             })())
         }
-        "models" if rest == ["check"] => {
-            report(common::ltg_home_dir().and_then(|home| pretty(&catalog::check(&home)?)))
-        }
+        "models" if rest == ["check"] => report(common::ltg_home_dir().and_then(|home| {
+            let mut report = catalog::check(&home)?;
+            report["quota"] = quota::monitor(&home)?;
+            pretty(&report)
+        })),
         "models" if rest.first().is_some_and(|s| s == "refresh") => {
             let o = opts(&rest[1..], &["--host","--cwd"], &[], 0)?;
             let host = o.get("--host").ok_or("models refresh requires --host t3|orca")?;

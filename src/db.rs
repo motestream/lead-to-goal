@@ -203,10 +203,14 @@ pub fn open_state_db(path: &Path) -> LtgResult<Connection> {
         "INSERT OR IGNORE INTO meta VALUES ('fence', ?1, ?2)",
         params![r#"{"epoch":1,"generation":1}"#, utc_now_iso()],
     )?;
+    conn.execute("INSERT INTO waits(id,attempt_id,lineage_id,kind,label,created_at)
+      SELECT 'legacy-'||a.id,a.id,a.lineage_id,'human_decision',COALESCE(NULLIF(a.summary_text,''),a.title),COALESCE(a.closed_at,a.created_at)
+      FROM attempts a WHERE a.status='waiting' AND NOT EXISTS(SELECT 1 FROM waits WHERE attempt_id=a.id)
+      ON CONFLICT DO NOTHING", [])?;
     Ok(conn)
 }
 
-const DB_SCHEMA_VERSION: i64 = 4;
+const DB_SCHEMA_VERSION: i64 = 5;
 
 fn ensure_title_compat_triggers(conn: &Connection) -> LtgResult<()> {
     conn.execute_batch(
@@ -519,6 +523,14 @@ pub fn get_attempt(conn: &Connection, id: &str) -> LtgResult<Option<AttemptSumma
         .optional()?)
 }
 
+pub fn list_unfinished(conn: &Connection) -> LtgResult<Vec<AttemptSummary>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ATTEMPT_FIELDS} FROM attempts WHERE status IN ('reserved','running','waiting')
+     OR (kind='edit' AND status='closed' AND settled_at IS NULL) ORDER BY created_at, rowid"
+    ))?;
+    Ok(stmt.query_map([], attempt_row)?.collect::<Result<_, _>>()?)
+}
+
 pub fn list_attempts_recent(conn: &Connection, limit: usize) -> LtgResult<Vec<AttemptSummary>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {ATTEMPT_FIELDS} FROM attempts ORDER BY created_at DESC, rowid DESC LIMIT ?1"
@@ -607,42 +619,70 @@ pub fn close_attempt_idempotent(
     has_code_mutation: Option<bool>,
 ) -> LtgResult<bool> {
     with_immediate_tx(conn, |tx| {
-        let current: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT status, summary_text FROM attempts WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((current_status, current_summary)) = current else {
-            return Ok(false);
-        };
-        if matches!(
-            current_status.as_str(),
-            "landed" | "abandoned" | "parked" | "cancelled"
-        ) || (current_status == "closed" && current_summary.as_deref() == Some(summary))
-        {
-            return Ok(false);
+        close_in_tx(tx, id, status, summary, has_code_mutation, None)
+    })
+}
+
+pub fn close_in_tx(
+    tx: &Connection,
+    id: &str,
+    status: &str,
+    summary: &str,
+    has_code_mutation: Option<bool>,
+    review_by: Option<&str>,
+) -> LtgResult<bool> {
+    let current: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, summary_text FROM attempts WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((current_status, current_summary)) = current else {
+        return Ok(false);
+    };
+    if matches!(
+        current_status.as_str(),
+        "landed" | "abandoned" | "parked" | "cancelled"
+    ) || (current_status == "closed"
+        && matches!(status, "closed" | "done")
+        && current_summary.as_deref() == Some(summary))
+    {
+        return Ok(false);
+    }
+    let status = match status {
+        "done" | "closed" => "closed",
+        "failed" | "gate_fail" => "gate_fail",
+        "waiting" | "infra_stall" => status,
+        _ => {
+            return Err(LtgError::new(
+                "invalid_status",
+                format!("invalid close status: {status}"),
+            ));
         }
-        let status = match status {
-            "done" | "closed" => "closed",
-            "failed" | "gate_fail" => "gate_fail",
-            "waiting" | "infra_stall" => status,
-            _ => {
-                return Err(LtgError::new(
-                    "invalid_status",
-                    format!("invalid close status: {status}"),
-                ));
-            }
-        };
+    };
         tx.execute(
             "UPDATE attempts SET status = ?2, summary_text = ?3,
              has_code_mutation = COALESCE(?4, has_code_mutation), closed_at = ?5, last_event_at = ?5
              WHERE id = ?1",
-            params![id, status, summary, has_code_mutation, utc_now_iso()],
-        )?;
-        Ok(true)
-    })
+        params![id, status, summary, has_code_mutation, utc_now_iso()],
+    )?;
+    if status == "waiting" {
+        let label = if summary.is_empty() {
+            "Waiting for follow-up"
+        } else {
+            summary
+        };
+        if tx.execute("UPDATE waits SET label=?2, review_by=COALESCE(?3,review_by) WHERE attempt_id=?1 AND status='waiting'",params![id,label,review_by])?==0 {
+                let wait=next_seq_id(tx,"w")?;
+                tx.execute("INSERT INTO waits(id,attempt_id,lineage_id,kind,label,review_by,created_at)
+                 SELECT ?1,id,lineage_id,?2,?3,?4,?5 FROM attempts WHERE id=?6",
+                 params![wait,if review_by.is_some() {"delayed_date"} else {"human_decision"},label,review_by,utc_now_iso(),id])?;
+            }
+    } else {
+        tx.execute("UPDATE waits SET status='resolved',resolution_text=?2,resolved_at=?3 WHERE attempt_id=?1 AND status='waiting'",params![id,summary,utc_now_iso()])?;
+    }
+    Ok(true)
 }
 
 pub fn insert_run(conn: &Connection, r: &NewRun) -> LtgResult<i64> {
@@ -776,11 +816,23 @@ pub fn resolve_wait(
     status: &str,
     resolution: &str,
 ) -> LtgResult<bool> {
-    Ok(conn.execute(
+    if !matches!(status, "resolved" | "expired" | "cancelled") {
+        return Err(LtgError::new(
+            "invalid_status",
+            "expected resolved, expired or cancelled",
+        ));
+    }
+    let changed = conn.execute(
         "UPDATE waits SET status = ?2, resolution_text = ?3, resolved_at = ?4
          WHERE id = ?1 AND status = 'waiting'",
         params![id, status, resolution, utc_now_iso()],
-    )? != 0)
+    )? != 0;
+    if changed {
+        conn.execute("UPDATE attempts SET status=?2, last_event_at=?3, closed_at=?3, summary_text=?4 WHERE id=(SELECT attempt_id FROM waits WHERE id=?1)
+        AND status='waiting' AND NOT EXISTS(SELECT 1 FROM waits WHERE attempt_id=attempts.id AND status='waiting')",
+        params![id,if status=="resolved" {"closed"} else {"cancelled"},utc_now_iso(),resolution])?;
+    }
+    Ok(changed)
 }
 
 pub fn record_table_read(conn: &Connection, table: &str) {

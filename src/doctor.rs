@@ -54,6 +54,8 @@ pub struct RepoDoctorSummary {
     pub overrides_7d: i64,
     pub attempts_7d: i64,
     pub open_reserved: i64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,7 +416,118 @@ fn scan_repo_readonly(repo_dir: &Path, models_toml: &str) -> Option<RepoDoctorSu
         )
         .unwrap_or(0);
 
+    let mut warnings = Vec::new();
+    let home = repo_dir.parent()?.parent()?;
+    let now = unix_now_secs();
+    let layout = crate::common::RepoLayout::for_repo(home, &repo_id);
+    let trust = fs::read(&layout.trust_json)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::common::TrustRecord>(&b).ok());
+    let root = trust
+        .as_ref()
+        .and_then(|r| Path::new(&r.canonical_git_common_dir).parent());
+    if let Some(root) = root
+        && let Ok(crate::common::TrustState::Trusted { config, .. }) =
+            crate::common::load_trust_state(root, &layout)
+    {
+        let branch = config.default_branch.as_deref().unwrap_or("main");
+        if !config.checks.contains_key("fast") {
+            let generated = crate::common::render_default_toml(branch, root);
+            let proposal = generated
+                .split_once("[checks.fast]")
+                .map_or("define a deterministic offline command", |(_, s)| s.trim());
+            warnings.push(format!(
+                "missing [checks.fast]. Review {proposal}, commit and run ltg trust"
+            ));
+        }
+        if crate::git::protected_matcher(&config.protected_globs).is_err()
+            || crate::git::protected_matcher(&config.frozen_check_globs).is_err()
+        {
+            warnings.push("invalid protection glob".into());
+        }
+        if config.opt_in_line_ratchet {
+            warnings.push("opt_in_line_ratchet unsupported".into());
+        }
+        if let Some(cap) = config.daily_cw_tok_budget {
+            let used=conn.query_row("SELECT SUM(cw_tok) FROM turn_usage WHERE COALESCE(finished_at,measured_at)>=?1",[crate::common::utc_today_ymd()],|r|r.get::<_,Option<i64>>(0)).ok().flatten();
+            if used.is_some_and(|n| n >= cap) {
+                warnings.push("UTC daily cw_tok warning threshold reached".into());
+            }
+        }
+        match crate::git::branch_oid(root, branch) {
+            Ok(head) if get_meta("last_landed_oid") == Some(serde_json::json!(head)) => (),
+            _ => warnings.push(format!("review {branch} drift before ltg baseline")),
+        }
+    } else {
+        warnings.push("missing repository or untrusted configuration".into());
+    }
+    if let Ok(mut st)=conn.prepare("SELECT id,worktree_path FROM attempts WHERE worktree_state IN ('open','parked','pending_gc')") &&
+       let Ok(rows)=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))){
+        for (id,path) in rows.flatten(){
+            if path.is_none_or(|p|!Path::new(&p).join(".git").is_file()){warnings.push(format!("{id} missing worktree. Reconcile before retry or cleanup"));}
+        }
+    }
+    for (sql, label) in [
+        (
+            "SELECT COUNT(*) FROM attempts a LEFT JOIN evidence e ON a.id=e.attempt_id WHERE a.kind='edit' AND a.status='closed' AND a.settled_at IS NULL AND (a.worktree_path IS NULL OR e.closed_oid IS NULL)",
+            "closed edits without a bound candidate",
+        ),
+        (
+            "SELECT COUNT(*) FROM evidence WHERE json_extract(receipt_json,'$.mismatch')=1",
+            "host route mismatches",
+        ),
+        (
+            "SELECT COUNT(*) FROM attempts WHERE status='reserved' AND datetime(created_at)<=datetime('now','-30 minutes')",
+            "reservations older than 30m",
+        ),
+        (
+            "SELECT COUNT(*) FROM attempts WHERE status='waiting' AND NOT EXISTS(SELECT 1 FROM waits w WHERE w.attempt_id=attempts.id AND w.status='waiting' AND datetime(w.review_by)>datetime('now'))",
+            "overdue or unscheduled waits",
+        ),
+        (
+            "SELECT COUNT(*) FROM attempts WHERE status='running' AND t3_thread_id IS NULL AND t3_task_id IS NULL",
+            "running attempts without host receipts",
+        ),
+    ] {
+        match conn.query_row(sql, [], |r| r.get::<_, i64>(0)) {
+            Ok(n) if n > 0 => warnings.push(format!("{n} {label}")),
+            Err(_) => warnings.push(format!("cannot inspect {label}")),
+            _ => (),
+        }
+    }
+    if let Some(wake) = get_meta("last_wake")
+        && wake["refresh_failed"] == true
+        && caps_val.is_none()
+        && wake["at"]
+            .as_str()
+            .and_then(crate::common::parse_iso_to_epoch_secs)
+            .is_some_and(|t| now.saturating_sub(t) < 3600)
+    {
+        warnings.push("inventory refresh required on active host".into());
+    }
+    let entries = crate::quota::entries(&conn, home).unwrap_or_default();
+    if let Ok(doc) = toml::from_str::<toml::Value>(models_toml)
+        && let Some(pools) = doc.get("pools").and_then(|p| p.as_table())
+    {
+        let unknown: Vec<_> = pools
+            .keys()
+            .filter(|id| {
+                !entries.iter().any(|e| {
+                    e.pool == **id
+                        && crate::common::parse_iso_to_epoch_secs(&e.updated_at)
+                            .is_some_and(|t| now.saturating_sub(t) <= 21600)
+                        && crate::common::parse_iso_to_epoch_secs(&e.reset_at)
+                            .is_some_and(|t| t > now)
+                })
+            })
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            warnings.push(format!("quota unknown or stale ({})", unknown.join(", ")));
+        }
+    }
     Some(RepoDoctorSummary {
+        warnings,
         repo_id,
         repo_name,
         inventory_stale: caps_val.is_none(),
@@ -508,7 +621,9 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
         .filter(|m| !acked_removed.contains(m.as_str()))
         .collect();
 
-    let has_drift = repos.iter().any(|r| !r.schema_drift.is_empty());
+    let has_drift = repos
+        .iter()
+        .any(|r| !r.schema_drift.is_empty() || !r.warnings.is_empty());
     let has_actionable = !issues.is_empty()
         || new_panic_bytes > 0
         || !new_models.is_empty()
@@ -547,6 +662,11 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
             drift_str,
             if r.inventory_stale { "stale" } else { "fresh" }
         ));
+    }
+    for repo in &repos {
+        for w in &repo.warnings {
+            lines.push(format!("WARN {} {w}", repo.repo_name));
+        }
     }
     for iss in issues.iter().take(20) {
         lines.push(format!(
