@@ -222,6 +222,11 @@ pub fn has_code_mutation(cwd: &Path, base_oid: &str) -> LtgResult<bool> {
         )?)?)
 }
 
+pub fn compute_commit_tree_hash(cwd: &Path, commit: &str) -> LtgResult<String> {
+    let tree = run_git_ok(cwd, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+    Ok(blake3::hash(tree.as_bytes()).to_hex().to_string())
+}
+
 pub fn compute_tree_hash(cwd: &Path) -> LtgResult<String> {
     let head_tree = run_git_ok(cwd, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     let status = checked_output(cwd, STATUS)?;

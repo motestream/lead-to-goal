@@ -577,6 +577,70 @@ fn fast_cannot_be_replaced_and_approval_is_bound_to_exact_tree() {
 }
 
 #[test]
+fn standalone_review_binds_to_immutable_base_hash() {
+    let s = Scenario::new();
+    // Dirty untracked file on the main worktree must not prevent or skew the immutable base hash.
+    fs::write(s.repo.join("untracked-noise.txt"), "noise").unwrap();
+    let rev = tool_json(&s.call(
+        "ltg_dispatch",
+        json!({
+            "kind": "review",
+            "title": "standalone audit",
+            "objective": "audit baseline",
+            "exclude_vendors": ["anthropic"]
+        }),
+    ));
+    let id = rev["attempt_id"].as_str().unwrap();
+    let hash = rev["review_hash"]
+        .as_str()
+        .expect("standalone review should return immutable base review_hash");
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(rev["route"]["underlying_vendor"], "anthropic");
+    let task = rev["delegate_task_args"]["task"].as_str().unwrap();
+    assert!(task.contains(&format!("--reviewed-hash {hash}")));
+
+    // Wrong 64-char hash is rejected.
+    let wrong = "0".repeat(64);
+    assert!(!s.cli(
+        &s.repo,
+        &[
+            "close",
+            id,
+            "--status",
+            "done",
+            "--summary",
+            "looks good",
+            "--verdict",
+            "approve",
+            "--reviewed-hash",
+            &wrong,
+        ],
+    ));
+
+    // Exact assigned immutable base hash is accepted and recorded.
+    assert!(s.cli(
+        &s.repo,
+        &[
+            "close",
+            id,
+            "--status",
+            "done",
+            "--summary",
+            "looks good",
+            "--verdict",
+            "approve",
+            "--reviewed-hash",
+            hash,
+        ],
+    ));
+    let record = tool_json(&s.call("ltg_status", json!({"attempt_id": id})));
+    assert_eq!(record["proof"]["reviewed_hash"], hash);
+    assert_eq!(record["proof"]["verdict"], "approve");
+    assert_eq!(record["proof"]["findings"], "looks good");
+}
+
+#[test]
 fn e2e_merge_queue_rebase_reverify_and_dirty_abandon_park() {
     let tmp = TempDir::new("land");
     let home = tmp.path().join("home");

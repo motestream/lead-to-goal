@@ -971,6 +971,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
     let mut excluded = string_array(args, "exclude_vendors")?;
     let mut review_hash = None;
     let mut review_note = String::new();
+    let mut bind_base_review = kind == "review";
     if kind == "review"
         && let Some(pid) = &parent_id
     {
@@ -978,31 +979,34 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
         if !excluded.contains(&author.underlying_vendor) {
             excluded.push(author.underlying_vendor.clone());
         }
-        if author.kind == "edit" && author.status == "closed" {
-            let oid: Option<String> = conn
-                .query_row(
-                    "SELECT closed_oid FROM evidence WHERE attempt_id=?1",
-                    [pid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            if let (Some(oid), Some(path)) = (oid, author.worktree_path) {
-                let wt = Path::new(&path);
-                if git::head_oid(wt)? != oid
-                    || !git::is_worktree_clean(wt)?
-                    || git::git_common_dir(wt)? != git::git_common_dir(&repo.root)?
-                {
-                    return Err(LtgError::new(
-                        "review_mismatch",
-                        "close the current clean candidate again",
-                    ));
+        if author.kind == "edit" {
+            bind_base_review = false;
+            if author.status == "closed" {
+                let oid: Option<String> = conn
+                    .query_row(
+                        "SELECT closed_oid FROM evidence WHERE attempt_id=?1",
+                        [pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let (Some(oid), Some(path)) = (oid, author.worktree_path) {
+                    let wt = Path::new(&path);
+                    if git::head_oid(wt)? != oid
+                        || !git::is_worktree_clean(wt)?
+                        || git::git_common_dir(wt)? != git::git_common_dir(&repo.root)?
+                    {
+                        return Err(LtgError::new(
+                            "review_mismatch",
+                            "close the current clean candidate again",
+                        ));
+                    }
+                    let hash = git::compute_tree_hash(wt)?;
+                    review_note = format!(
+                        "\nReview parent {pid} at commit {oid} in {path} read-only. Verify that HEAD stays at that commit. Include --verdict approve|changes_requested --reviewed-hash {hash} on close; summarize outstanding findings or their resolution."
+                    );
+                    review_hash = Some(hash);
                 }
-                let hash = git::compute_tree_hash(wt)?;
-                review_note = format!(
-                    "\nReview parent {pid} at commit {oid} in {path} read-only. Verify that HEAD stays at that commit. Include --verdict approve|changes_requested --reviewed-hash {hash} on close; summarize outstanding findings or their resolution."
-                );
-                review_hash = Some(hash);
             }
         }
     }
@@ -1068,6 +1072,17 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
     let uses_24h = db::count_recent_model_uses(conn, kind, &since_24h)?;
     let route = route::select_route(&models, &req, caps.as_ref(), &quotas(conn)?, &uses_24h, now_secs)?;
     let base_oid = git::branch_oid(&repo.root, &repo.branch(config)?)?;
+    if bind_base_review {
+        let hash = git::compute_commit_tree_hash(&repo.root, &base_oid)?;
+        let target = parent_id.as_deref().map_or_else(
+            || format!("commit {base_oid}"),
+            |pid| format!("parent {pid} at commit {base_oid}"),
+        );
+        review_note = format!(
+            "\nReview {target} read-only. Include --verdict approve|changes_requested --reviewed-hash {hash} on close; summarize outstanding findings or their resolution."
+        );
+        review_hash = Some(hash);
+    }
     let mut artifacts = Vec::new();
     let result = db::with_immediate_tx(conn, |tx| {
         db::assert_fence(tx, fence)?;
