@@ -1,5 +1,6 @@
 //! An opt-in T3 liveness guard. Read-only projections are hints, never permission
 //! to run a driver. A trusted receiver rechecks the host immediately before delivery.
+mod native;
 use crate::{
     common::{self, LtgError, LtgResult, RepoLayout, TrustState},
     doctor, git, win,
@@ -25,6 +26,8 @@ struct Guard {
     hold: bool,
     #[serde(default)]
     receipts: Vec<(String, u64)>,
+    #[serde(default)]
+    conflict_alert: Option<(String, u64)>,
 }
 
 #[derive(Debug)]
@@ -176,6 +179,10 @@ fn t3() -> LtgResult<Connection> {
 }
 fn snapshot(g: &Guard) -> LtgResult<Snapshot> {
     let db = t3()?;
+    bound_snapshot(&db, g)
+}
+
+fn bound_snapshot(db: &Connection, g: &Guard) -> LtgResult<Snapshot> {
     let root: String = db.query_row(
         "SELECT workspace_root FROM projection_projects
         WHERE project_id=?1 AND archived_at IS NULL AND deleted_at IS NULL",
@@ -185,7 +192,7 @@ fn snapshot(g: &Guard) -> LtgResult<Snapshot> {
     if fs::canonicalize(root)? != fs::canonicalize(&g.root)? {
         return Err(error("workspace mismatch"));
     }
-    observe(&db, &g.thread)
+    observe(db, &g.thread)
 }
 fn setup(
     mode: &str,
@@ -216,6 +223,7 @@ fn setup(
             human: String::new(),
             hold: false,
             receipts: vec![],
+            conflict_alert: None,
         }
     } else {
         serde_json::from_slice(&fs::read(path)?)?
@@ -266,11 +274,39 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
         ));
     }
     trusted(layout, &g.root)?;
-    let snapshot = snapshot(&g)?;
+    let db = t3()?;
+    let tx = db.unchecked_transaction()?;
+    let snapshot = bound_snapshot(&tx, &g)?;
     let next = has_next(layout)?;
-    let state = reason(&g, &snapshot, next, now);
+    let mut state = reason(&g, &snapshot, next, now);
+    let mut native = None;
+    let mut diagnostic = false;
+    if matches!(state, "ready" | "busy_or_blocked" | "no_next")
+        && let Some(end) = snapshot.end
+        && end.saturating_add(GRACE) <= now
+    {
+        native = native::inspect(&tx, &g.thread, &g.root, end)
+            .unwrap_or_else(|_| Some(native::Health { unavailable: true, ..Default::default() }));
+        if let Some(health) = &native {
+            if health.conflict() {
+                state = if health.unavailable { "provider_unverified" } else { "provider_conflict" };
+                // A discrepancy is only an alert. It must never consume a wake receipt.
+                diagnostic = true;
+            } else if health.busy > 0 {
+                state = "busy_or_blocked";
+            }
+        }
+    }
+    drop(tx);
     let ready = state == "ready";
-    let send = ready && mode == "scan" && signal(&mut g, &snapshot.run, now);
+    let prior = g.conflict_alert.as_ref().filter(|(run, _)| run == &snapshot.run);
+    let notify_conflict = diagnostic && prior.is_none();
+    let report_conflict = diagnostic && (mode != "pending" ||
+        prior.is_some_and(|(_, at)| now.saturating_sub(*at) < RETRY));
+    let send = mode == "scan" && (notify_conflict || (ready && signal(&mut g, &snapshot.run, now)));
+    if send && diagnostic {
+        g.conflict_alert = Some((snapshot.run.clone(), now));
+    }
     if send {
         store(layout, &g)?;
     }
@@ -282,7 +318,8 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
     Ok((
         json!({"repo":layout.repo_id, "thread":g.thread,"project":g.project,
         "run":snapshot.run,"status":snapshot.status,"state":state,"next":next,
-        "alert":alert,"pending":pending,"signal":send,"clientRequestId":format!("ltg-recover-{key}")}),
+        "provider_health":native,"alert":alert || report_conflict,"pending":pending,"signal":send,
+        "clientRequestId":format!("ltg-recover-{key}")}),
         send,
     ))
 }
@@ -295,12 +332,13 @@ pub fn command(
 ) -> LtgResult<Value> {
     let home = common::ltg_home_dir()?;
     match mode {
+        "restart-check" => return native::restart_check(),
         "alert" => return alert(&home, cwd),
         "enable" | "resume" | "hold" => return setup(mode, &home, cwd, project, thread),
         "scan" | "pending" | "status" => {}
         _ => {
             return Err(error(
-                "expected enable, resume, hold, alert, scan, pending or status",
+                "expected enable, resume, hold, alert, scan, pending, restart-check or status",
             ));
         }
     }
@@ -359,6 +397,7 @@ mod tests {
                 human: String::new(),
                 hold: false,
                 receipts: vec![],
+                conflict_alert: None,
             },
         )
     }

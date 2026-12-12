@@ -28,7 +28,7 @@ const USAGE: &str = "usage: ltg <command>
   upgrade [--cwd <dir>] [--apply]
   guard enable --project <id> --thread <id> [--cwd <dir>]
   guard hold|resume|alert [--cwd <dir>]
-  guard status|scan|pending
+  guard status|scan|pending|restart-check
   baseline [--cwd <dir>] --expect-oid <oid> --reason <text>
   reconcile [--cwd <dir>] --host t3|orca [--driver-thread <id>]
   status [--cwd <dir>] [--days <n>] [--json]

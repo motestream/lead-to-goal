@@ -10,6 +10,76 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 
+def native_cases(run, db, repo, native):
+    """An old child is finished twice while an untracked successor is still training."""
+    db.executescript("""
+ALTER TABLE orchestration_v2_projection_threads ADD COLUMN provider_instance_id TEXT DEFAULT 'codex';
+ALTER TABLE orchestration_v2_projection_threads ADD COLUMN active_provider_thread_id TEXT;
+ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN origin TEXT;
+ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT;
+CREATE TABLE orchestration_v2_projection_provider_threads(thread_id,provider_thread_id,driver,payload_json);
+""")
+    # The first Codex recovery should also work without an OpenCode database.
+    def setup():
+        db.executescript("""
+UPDATE orchestration_v2_projection_threads SET provider_instance_id='opencode',active_provider_thread_id='pt';
+INSERT INTO orchestration_v2_projection_provider_threads VALUES('t','pt','opencode',
+  '{"nativeThreadRef":{"nativeId":"ses_main"},"pendingBackgroundTasks":[{"taskId":"old","kind":"subagent"}]}');
+INSERT INTO orchestration_v2_projection_subagents VALUES('t',NULL,'provider_native','{"nativeTaskRef":{"nativeId":"old"}}');
+INSERT INTO orchestration_v2_projection_runs VALUES('t','three',3,'completed','2025-12-11T03:54:40Z');
+""")
+        oc = sqlite3.connect(native, isolation_level=None)
+        try:
+            oc.executescript("""
+CREATE TABLE session_v2(id TEXT PRIMARY KEY,parent_id,directory,time_updated,time_idle,time_busy,time_suspended,time_archived,idle_outcome);
+CREATE TABLE session_message(session_id,seq,type);
+CREATE TABLE session_inbox(session_id);
+CREATE TABLE session_part(session_id,call_id,type,data);
+INSERT INTO session_v2 VALUES('ses_main',NULL,NULL,10000,10000,1,NULL,NULL,'succeeded');
+INSERT INTO session_v2 VALUES('ses_old','ses_main',NULL,9000,9000,1,NULL,NULL,'succeeded');
+INSERT INTO session_v2 VALUES('ses_live','ses_main',NULL,11000,NULL,11000,11000,NULL,NULL);
+INSERT INTO session_part VALUES('ses_main','old','tool','{"name":"subagent","state":{"metadata":{"sessionID":"ses_old"}}}');
+INSERT INTO session_message VALUES('ses_old',1,'idle'),('ses_old',2,'idle');
+""")
+            oc.execute("UPDATE session_v2 SET directory=?", (str(repo),))
+            blocked = run("guard", "scan")
+            entry = blocked["drivers"][0]
+            assert blocked["notification_attempted"] and entry["state"] == "provider_conflict", blocked
+            assert entry["alert"] and not entry["pending"]
+            h = entry["provider_health"]
+            assert h["stale_receipts"] == h["untracked_busy"] == h["duplicate_completions"] == 1, h
+            assert not run("guard", "scan")["notification_attempted"]
+            assert run("guard", "pending")["drivers"][0]["alert"]
+            # A tracked live child blocks recovery without a false discrepancy.
+            oc.execute("UPDATE session_part SET data=replace(data,'ses_old','ses_live')")
+            state = run("guard", "status")["drivers"][0]
+            assert state["state"] == "busy_or_blocked" and not state["pending"], state
+            def must_block():
+                try:
+                    run("guard", "restart-check")
+                except subprocess.CalledProcessError:
+                    return
+                raise AssertionError("unsafe restart allowed")
+            must_block()
+            oc.execute("UPDATE session_v2 SET time_idle=12000,time_suspended=NULL,idle_outcome='succeeded'")
+            assert run("guard", "restart-check")["opencode_busy"] == 0
+            # Unrelated work elsewhere must block a shared restart, not this driver's recovery.
+            oc.execute("INSERT INTO session_v2 VALUES('other',NULL,NULL,11000,NULL,11000,NULL,NULL,NULL)")
+            must_block()
+            db.execute("DELETE FROM orchestration_v2_projection_subagents")
+            db.execute("""UPDATE orchestration_v2_projection_provider_threads
+                          SET payload_json='{"nativeThreadRef":{"nativeId":"ses_main"}}'""")
+            assert run("guard", "status")["drivers"][0]["state"] == "ready"
+            oc.execute("UPDATE session_v2 SET time_updated=1800000000000 WHERE id='ses_main'")
+            assert run("guard", "status")["drivers"][0]["provider_health"]["ahead"]
+            oc.execute("DROP TABLE session_inbox")
+            bad = run("guard", "status")["drivers"][0]
+            assert bad["state"] == "provider_unverified" and not bad["pending"]
+        finally:
+            oc.close()
+    return setup
+
+
 def exercise(binary, tmp):
     requests = []
 
@@ -26,7 +96,8 @@ def exercise(binary, tmp):
     repo = tmp / "repo"
     repo.mkdir()
     host = tmp / "fixture.sqlite"
-    env = dict(os.environ, LTG_HOME=str(home), LTG_T3_STATE_DB=str(host),
+    native = tmp / "native.db"
+    env = dict(os.environ, LTG_OPENCODE_STATE_DB=str(native), LTG_HOME=str(home), LTG_T3_STATE_DB=str(host),
                LTG_DISABLE_WEBHOOK="0", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
 
     def run(*args):
@@ -51,6 +122,7 @@ INSERT INTO orchestration_v2_projection_threads VALUES('t','p',NULL,NULL,'defaul
 INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','2025-12-11T03:04:40.000Z');
 """)
             db.execute("INSERT INTO projection_projects VALUES('p',?,NULL,NULL)", (str(repo),))
+            check_native = native_cases(run, db, repo, native)
             assert not run("guard", "scan")["drivers"]
             registration = run("guard", "enable", "--thread", "t", "--project", "p")
             registry = home / "repos" / registration["repo"]
@@ -75,6 +147,7 @@ INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','202
             assert run("guard", "alert")["deduplicated"]
             assert run("guard", "pending")["drivers"][0]["alert"]
             assert [r["kind"] for r in requests] == ["driver_recovery", "driver_recovery", "monitor_alert"]
+            check_native()
             db.execute("DROP TABLE orchestration_v2_projection_threads")
             assert not run("guard", "pending")["drivers"]
         finally:
