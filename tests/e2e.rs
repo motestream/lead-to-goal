@@ -790,3 +790,80 @@ fn e2e_merge_queue_rebase_reverify_and_dirty_abandon_park() {
     assert_eq!(attic_oid.len(), 40);
     assert!(!wt2.exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn e2e_registered_powershell_check_uses_non_verbatim_cwd() {
+    let tmp = TempDir::new("ps-cwd");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src").join("probe.txt"), "ok\n").unwrap();
+    let repo_str = repo.to_string_lossy().to_string();
+
+    let init = mcp_round_trip(
+        &home,
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ltg_init","arguments":{"cwd":repo_str,"goal":"Verify PowerShell cwd","rules":"1. Keep main green."}}})],
+    );
+    assert_eq!(tool_json(&init[0])["ok"], true);
+
+    let mut toml = fs::read_to_string(repo.join("ltg.toml")).unwrap();
+    toml.push_str(
+        "\n[checks.fast]\ncmd = [\"powershell.exe\", \"-NoProfile\", \"-NonInteractive\", \"-Command\", \"$p = (Resolve-Path .\\\\src).Path; Write-Output $p; if ($p -like '*\\\\\\\\?\\\\*' -or $p -like 'Microsoft.PowerShell.Core*') { exit 1 }\"]\ntimeout_s = 30\n",
+    );
+    fs::write(repo.join("ltg.toml"), toml).unwrap();
+    git(&repo, &["add", "ltg.toml", "src/probe.txt"]);
+    git(&repo, &["commit", "-m", "chore: register powershell fast check"]);
+
+    let trust_out = Command::new(bin())
+        .args(["trust", "--cwd"])
+        .arg(&repo)
+        .env("LTG_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(trust_out.status.success(), "{}", String::from_utf8_lossy(&trust_out.stderr));
+
+    // 1) CLI `ltg x --check fast` must pass with a regular drive-letter cwd.
+    let cli_out = Command::new(bin())
+        .args(["x", "--check", "fast", "--cwd"])
+        .arg(&repo)
+        .env("LTG_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(!cli_stdout.contains(r"\\?\"), "unexpected verbatim cwd in CLI output: {cli_stdout}");
+
+    // 2) MCP `ltg_settle` land reverify must also pass with a regular drive-letter cwd.
+    let disp = tool_json(&mcp_round_trip(
+        &home,
+        &[json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ltg_dispatch","arguments":{"cwd":repo_str,"epoch":1,"generation":1,"kind":"edit","title":"Test PS check on land","objective":"Verify land reverify cwd","check_id":"fast"}}})],
+    )[0]);
+    let aid = disp["attempt_id"].as_str().unwrap().to_string();
+    let wt = tmp.path().join("wt-ps");
+    git(&repo, &["worktree", "add", "-b", "wt/ps", wt.to_str().unwrap(), "HEAD"]);
+    fs::write(wt.join("src").join("added.txt"), "hello\n").unwrap();
+    git(&wt, &["add", "src/added.txt"]);
+    git(&wt, &["commit", "-m", "feat: add src/added.txt"]);
+
+    let close_out = Command::new(bin())
+        .args(["close", &aid, "--cwd"])
+        .arg(&wt)
+        .args(["--status", "done", "--summary", "added src/added.txt"])
+        .env("LTG_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(close_out.status.success(), "{}", String::from_utf8_lossy(&close_out.stderr));
+
+    let land = tool_json(&mcp_round_trip(
+        &home,
+        &[json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ltg_settle","arguments":{"cwd":repo_str,"epoch":1,"generation":1,"action":"land","confirmed_terminal":true,"attempt_id":aid,"source_branch":"wt/ps","source_worktree":wt.to_string_lossy()}}})],
+    )[0]);
+    assert!(land["reverified_run_id"].as_i64().is_some(), "land failed: {land}");
+    assert!(repo.join("src").join("added.txt").exists());
+}

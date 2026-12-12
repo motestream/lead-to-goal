@@ -66,6 +66,10 @@ pub fn to_win_io_path(path: &Path) -> PathBuf {
     os::io_path(path)
 }
 
+pub fn to_win_child_cwd(path: &Path) -> PathBuf {
+    os::child_cwd(path)
+}
+
 fn create_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -300,6 +304,81 @@ mod os {
             prefixed.extend(wide);
         }
         OsString::from_wide(&prefixed).into()
+    }
+
+    fn is_reserved_dos_device(segment: &[u16]) -> bool {
+        let stem = segment
+            .split(|&u| u == u16::from(b'.'))
+            .next()
+            .unwrap_or(segment);
+        let len = stem.len();
+        if !(3..=4).contains(&len) || !stem.iter().all(|&u| u <= 0x7f) {
+            return false;
+        }
+        let mut ascii = [0u8; 4];
+        for (slot, &unit) in ascii.iter_mut().zip(stem) {
+            *slot = (unit as u8).to_ascii_uppercase();
+        }
+        match &ascii[..len] {
+            b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+            [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => (b'1'..=b'9').contains(d),
+            _ => false,
+        }
+    }
+
+    fn is_win32_representable_tail(tail: &[u16], require_server_share: bool) -> bool {
+        if tail.contains(&u16::from(b'/')) {
+            return false;
+        }
+        let trimmed = tail.strip_suffix(&[BACKSLASH]).unwrap_or(tail);
+        if trimmed.is_empty() {
+            return !require_server_share;
+        }
+        let mut count = 0usize;
+        for seg in trimmed.split(|&u| u == BACKSLASH) {
+            if seg.is_empty()
+                || seg == [u16::from(b'.')]
+                || seg == [u16::from(b'.'), u16::from(b'.')]
+                || matches!(
+                    seg.last().copied(),
+                    Some(u) if u == u16::from(b' ') || u == u16::from(b'.')
+                )
+                || is_reserved_dos_device(seg)
+            {
+                return false;
+            }
+            count += 1;
+        }
+        !require_server_share || count >= 2
+    }
+
+    pub(super) fn child_cwd(path: &Path) -> PathBuf {
+        let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if let Some(rest) = wide.strip_prefix(&VERBATIM_PREFIX) {
+            if let [drive, colon, BACKSLASH, tail @ ..] = rest
+                && *colon == u16::from(b':')
+                && ((u16::from(b'A')..=u16::from(b'Z')).contains(drive)
+                    || (u16::from(b'a')..=u16::from(b'z')).contains(drive))
+                && rest.len() < 248
+                && is_win32_representable_tail(tail, false)
+            {
+                return OsString::from_wide(rest).into();
+            }
+            if let [u, n, c, BACKSLASH, tail @ ..] = rest
+                && (*u == u16::from(b'U') || *u == u16::from(b'u'))
+                && (*n == u16::from(b'N') || *n == u16::from(b'n'))
+                && (*c == u16::from(b'C') || *c == u16::from(b'c'))
+                && 2 + tail.len() < 248
+                && is_win32_representable_tail(tail, true)
+            {
+                let mut native = Vec::with_capacity(2 + tail.len());
+                native.extend_from_slice(&[BACKSLASH, BACKSLASH]);
+                native.extend_from_slice(tail);
+                return OsString::from_wide(&native).into();
+            }
+            return path.to_owned();
+        }
+        io_path(path)
     }
 
     fn success(result: BOOL) -> io::Result<()> {
@@ -565,7 +644,7 @@ mod os {
         }
         line.push(0);
         let app = nul_terminated(io_path(exe).as_os_str())?;
-        let cwd = nul_terminated(io_path(cwd).as_os_str())?;
+        let cwd = nul_terminated(child_cwd(cwd).as_os_str())?;
         let env = environment(extra_env)?;
         let (reader, pipe_writer) = io::pipe()?;
         let writer = duplicate(pipe_writer.as_raw_handle(), true)?;
@@ -730,6 +809,10 @@ mod os {
         path.to_owned()
     }
 
+    pub(super) fn child_cwd(path: &Path) -> PathBuf {
+        path.to_owned()
+    }
+
     pub(super) fn lock(file: &File) -> io::Result<()> {
         file.lock()
     }
@@ -865,6 +948,52 @@ mod tests {
             to_win_io_path(Path::new(&format!(r"\\{tail}"))),
             PathBuf::from(format!(r"\\?\UNC\{tail}"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_cwd_strips_representable_verbatim_paths_only() {
+        assert_eq!(
+            to_win_child_cwd(Path::new(r"\\?\C:\repo\test")),
+            PathBuf::from(r"C:\repo\test")
+        );
+        assert_eq!(
+            to_win_child_cwd(Path::new(r"\\?\C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            to_win_child_cwd(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            to_win_child_cwd(Path::new(r"C:\repo\test")),
+            PathBuf::from(r"C:\repo\test")
+        );
+        let long_drive = format!(r"\\?\C:\{}", "x".repeat(245));
+        assert_eq!(
+            to_win_child_cwd(Path::new(&long_drive)),
+            PathBuf::from(&long_drive)
+        );
+        let long_unc = format!(r"\\?\UNC\server\share\{}", "x".repeat(233));
+        assert_eq!(
+            to_win_child_cwd(Path::new(&long_unc)),
+            PathBuf::from(&long_unc)
+        );
+        for keep in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            r"\\?\C:\repo\..\other",
+            r"\\?\C:\repo.",
+            r"\\?\C:\repo ",
+            r"\\?\C:\NUL\repo",
+            r"\\?\C:\repo/sub",
+            r"\\?\C:\repo\\sub",
+        ] {
+            assert_eq!(
+                to_win_child_cwd(Path::new(keep)),
+                PathBuf::from(keep),
+                "should preserve verbatim path: {keep}"
+            );
+        }
     }
 
     #[test]
@@ -1003,5 +1132,48 @@ mod tests {
         assert_eq!(output.exit_code, None);
         assert!(String::from_utf8_lossy(&output.output_bytes).contains("descendant spawned"));
         assert!(output.duration_ms < 10_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_uses_non_verbatim_drive_cwd_for_powershell() {
+        let dir = TempDir::new();
+        let src_dir = dir.0.join("src");
+        fs::create_dir(&src_dir).unwrap();
+        let canonical = normalize_final_path(&dir.0).unwrap();
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "expected verbatim canonical path, got {canonical:?}"
+        );
+        let output = spawn_in_job_object(
+            Path::new("powershell.exe"),
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(Resolve-Path .\\src).Path".into(),
+            ],
+            &canonical,
+            &[],
+            15,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        let resolved = String::from_utf8_lossy(&output.output_bytes)
+            .trim()
+            .to_string();
+        assert!(
+            !resolved.contains(r"\\?\"),
+            "PowerShell Resolve-Path should receive a non-verbatim drive cwd, got: {resolved}"
+        );
+        assert!(
+            !resolved.contains("Microsoft.PowerShell.Core\\FileSystem::"),
+            "PowerShell Resolve-Path should not return a provider-qualified verbatim path, got: {resolved}"
+        );
+        assert_eq!(
+            normalize_final_path(Path::new(&resolved)).unwrap(),
+            normalize_final_path(&src_dir).unwrap()
+        );
     }
 }
