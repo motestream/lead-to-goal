@@ -1,0 +1,435 @@
+//! An opt-in T3 liveness guard. Read-only projections are hints, never permission
+//! to run a driver. A trusted receiver rechecks the host immediately before delivery.
+use crate::{
+    common::{self, LtgError, LtgResult, RepoLayout, TrustState},
+    doctor, git, win,
+};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const FILE: &str = "driver-guard.json";
+const GRACE: u64 = 120;
+const RETRY: u64 = 900;
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Guard {
+    root: PathBuf,
+    project: String,
+    thread: String,
+    human: String,
+    hold: bool,
+    #[serde(default)]
+    receipts: Vec<(String, u64)>,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    project: String,
+    human: String,
+    run: String,
+    status: String,
+    end: Option<u64>,
+    blocked: bool,
+}
+
+fn error(msg: &str) -> LtgError {
+    LtgError::new("guard", msg)
+}
+
+fn read_only(path: &Path) -> LtgResult<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.pragma_update(None, "query_only", true)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    Ok(db)
+}
+
+// One consistent statement. Never read message bodies, provider outputs or settings.
+fn observe(db: &Connection, thread: &str) -> LtgResult<Snapshot> {
+    Ok(db.query_row(
+        "SELECT t.project_id, r.run_id, r.status, unixepoch(r.completed_at),
+         COALESCE((SELECT m.message_id FROM orchestration_v2_projection_messages m
+         WHERE m.thread_id=t.thread_id AND m.role='user'
+         AND json_extract(m.payload_json,'$.createdBy') IS NOT 'agent'
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1),''),
+         t.deleted_at IS NOT NULL OR t.archived_at IS NOT NULL OR t.interaction_mode IS NOT 'default'
+         OR json_extract(t.payload_json,'$.settledAt') IS NOT NULL
+         OR json_extract(t.payload_json,'$.settledOverride') IS TRUE
+         OR json_extract(t.payload_json,'$.snoozedAt') IS NOT NULL
+         OR json_extract(t.payload_json,'$.snoozedUntil') IS NOT NULL
+         OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs a WHERE a.thread_id=t.thread_id
+                    AND (a.completed_at IS NULL OR a.status NOT IN ('completed','failed','interrupted','cancelled','rolled_back')))
+         OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests p
+                    WHERE p.thread_id=t.thread_id AND p.resolved_at IS NULL)
+         OR EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents s
+                    WHERE s.thread_id=t.thread_id AND s.completed_at IS NULL)
+         FROM orchestration_v2_projection_threads t JOIN orchestration_v2_projection_runs r
+         ON r.thread_id=t.thread_id WHERE t.thread_id=?1 ORDER BY r.ordinal DESC LIMIT 1",
+        [thread], |row| Ok(Snapshot{
+            project:row.get(0)?, run:row.get(1)?, status:row.get(2)?,
+            end:row.get(3)?, human:row.get(4)?, blocked:row.get(5)?
+        })
+    )?)
+}
+
+fn has_next(layout: &RepoLayout) -> LtgResult<bool> {
+    let conn = read_only(&layout.state_db)?;
+    let frontier: String = conn.query_row(
+        "SELECT value_json FROM meta WHERE key='frontier'",
+        [],
+        |r| r.get(0),
+    )?;
+    let text: String = serde_json::from_str(&frontier)?;
+    let line = text.lines().next().unwrap_or_default().trim();
+    Ok(line.strip_prefix("NEXT").is_some_and(|tail| {
+        tail.starts_with([' ', ':', '：']) && !tail.trim_matches([' ', ':', '：']).is_empty()
+    }))
+}
+
+fn reason(g: &Guard, s: &Snapshot, next: bool, now: u64) -> &'static str {
+    if g.hold {
+        return "held";
+    }
+    if s.project != g.project {
+        return "project_changed";
+    }
+    if s.human != g.human {
+        return "owner_input";
+    }
+    if !matches!(s.status.as_str(), "completed" | "failed") {
+        return "not_recoverable";
+    }
+    if s.blocked {
+        return "busy_or_blocked";
+    }
+    if !next {
+        return "no_next";
+    }
+    if !s
+        .end
+        .is_some_and(|end| end > 0 && end.saturating_add(GRACE) <= now)
+    {
+        return "grace";
+    }
+    "ready"
+}
+
+fn valid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:%".contains(&b))
+}
+
+fn trusted(layout: &RepoLayout, root: &Path) -> LtgResult<()> {
+    if matches!(common::load_trust_state(root,layout)?,TrustState::Trusted{record,..} if record.repo_id==layout.repo_id)
+    {
+        Ok(())
+    } else {
+        Err(error("untrusted project"))
+    }
+}
+fn store(layout: &RepoLayout, g: &Guard) -> LtgResult<()> {
+    win::atomic_write_bytes(&layout.root.join(FILE), &serde_json::to_vec_pretty(g)?)
+}
+
+// The monitor can only raise a fixed diagnostic flag. It cannot supply a prompt
+// or turn an explicit pause into permission to start a driver.
+fn alert(home: &Path, cwd: &Path) -> LtgResult<Value> {
+    let (id, root, _) = git::compute_repo_id(cwd)?;
+    let layout = RepoLayout::for_repo(home, &id);
+    trusted(&layout, &root)?;
+    let path = layout.root.join("guard-alert.json");
+    let now = common::unix_now_secs();
+    {
+        let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
+        let g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE))?)?;
+        if snapshot(&g)?.project != g.project {
+            return Err(error("project mismatch"));
+        }
+        if recent_alert(&layout, now) {
+            return Ok(json!({"deduplicated":true}));
+        }
+        win::atomic_write_bytes(&path, &serde_json::to_vec(&now)?)?;
+    }
+    doctor::fire_webhook(home, "check-alert", "monitor_alert", "cli", Some(&id), true);
+    Ok(json!({"notification_attempted":true}))
+}
+
+fn recent_alert(layout: &RepoLayout, now: u64) -> bool {
+    fs::read(layout.root.join("guard-alert.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<u64>(&b).ok())
+        .is_some_and(|at| at <= now && now - at < RETRY)
+}
+
+fn t3() -> LtgResult<Connection> {
+    read_only(&common::default_t3_state_db().ok_or_else(|| error("no T3 database"))?)
+}
+fn snapshot(g: &Guard) -> LtgResult<Snapshot> {
+    let db = t3()?;
+    let root: String = db.query_row(
+        "SELECT workspace_root FROM projection_projects
+        WHERE project_id=?1 AND archived_at IS NULL AND deleted_at IS NULL",
+        [&g.project],
+        |row| row.get(0),
+    )?;
+    if fs::canonicalize(root)? != fs::canonicalize(&g.root)? {
+        return Err(error("workspace mismatch"));
+    }
+    observe(&db, &g.thread)
+}
+fn setup(
+    mode: &str,
+    home: &Path,
+    cwd: &Path,
+    project: Option<&str>,
+    thread: Option<&str>,
+) -> LtgResult<Value> {
+    let (id, root, _) = git::compute_repo_id(cwd)?;
+    let layout = RepoLayout::for_repo(home, &id);
+    let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
+    let path = layout.root.join(FILE);
+    let mut g: Guard = if mode == "enable" {
+        trusted(&layout, &root)?;
+        if path.try_exists()? {
+            return Err(error("already configured; use resume"));
+        }
+        let project = project
+            .filter(|s| valid(s))
+            .ok_or_else(|| error("invalid project"))?;
+        let thread = thread
+            .filter(|s| valid(s))
+            .ok_or_else(|| error("invalid thread"))?;
+        Guard {
+            root,
+            project: project.into(),
+            thread: thread.into(),
+            human: String::new(),
+            hold: false,
+            receipts: vec![],
+        }
+    } else {
+        serde_json::from_slice(&fs::read(path)?)?
+    };
+    g.hold = mode == "hold";
+    if !g.hold {
+        trusted(&layout, &g.root)?;
+        let s = snapshot(&g)?;
+        if s.project != g.project {
+            return Err(error("project mismatch"));
+        }
+        g.human = s.human;
+    }
+    store(&layout, &g)?;
+    Ok(json!({"repo":id,"thread":g.thread,"held":g.hold}))
+}
+
+// Retry a lost webhook once. Every delivery for the same host run shares
+// one clientRequestId, even across monitor restarts.
+fn signal(g: &mut Guard, run: &str, now: u64) -> bool {
+    let attempts: Vec<_> = g.receipts.iter().filter(|(id, _)| id == run).collect();
+    if attempts.len() >= 2
+        || attempts
+            .last()
+            .is_some_and(|(_, at)| now.saturating_sub(*at) < RETRY)
+        || g.receipts
+            .iter()
+            .filter(|(_, at)| now.saturating_sub(*at) < 3600)
+            .count()
+            >= 4
+    {
+        return false;
+    }
+    g.receipts
+        .retain(|(id, at)| id == run || now.saturating_sub(*at) < 3600);
+    g.receipts.push((run.to_owned(), now));
+    true
+}
+
+fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool)> {
+    let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
+    let mut g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE))?)?;
+    let alert = recent_alert(layout, now);
+    if g.hold {
+        return Ok((
+            json!({"repo":layout.repo_id,"state":"held","alert":alert,"thread":g.thread,"project":g.project}),
+            false,
+        ));
+    }
+    trusted(layout, &g.root)?;
+    let snapshot = snapshot(&g)?;
+    let next = has_next(layout)?;
+    let state = reason(&g, &snapshot, next, now);
+    let ready = state == "ready";
+    let send = ready && mode == "scan" && signal(&mut g, &snapshot.run, now);
+    if send {
+        store(layout, &g)?;
+    }
+    let pending = ready
+        && g.receipts
+            .iter()
+            .any(|(r, at)| r == &snapshot.run && *at <= now && now - at < RETRY);
+    let key = common::sha256_hex(snapshot.run.as_bytes());
+    Ok((
+        json!({"repo":layout.repo_id, "thread":g.thread,"project":g.project,
+        "run":snapshot.run,"status":snapshot.status,"state":state,"next":next,
+        "alert":alert,"pending":pending,"signal":send,"clientRequestId":format!("ltg-recover-{key}")}),
+        send,
+    ))
+}
+
+pub fn command(
+    mode: &str,
+    cwd: &Path,
+    project: Option<&str>,
+    thread: Option<&str>,
+) -> LtgResult<Value> {
+    let home = common::ltg_home_dir()?;
+    match mode {
+        "alert" => return alert(&home, cwd),
+        "enable" | "resume" | "hold" => return setup(mode, &home, cwd, project, thread),
+        "scan" | "pending" | "status" => {}
+        _ => {
+            return Err(error(
+                "expected enable, resume, hold, alert, scan, pending or status",
+            ));
+        }
+    }
+    let mut states = vec![];
+    let mut notify = false;
+    let now = common::unix_now_secs();
+    let repos = home.join("repos");
+    if repos.try_exists()? {
+        for dir in fs::read_dir(repos)? {
+            let entry = dir?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !entry.file_type()?.is_dir()
+                || !common::is_valid_id(&id)
+                || !entry.path().join(FILE).is_file()
+            {
+                continue;
+            }
+            let layout = RepoLayout::for_repo(&home, &id);
+            let (row, send) = evaluate(&layout, mode, now).unwrap_or_else(|e| {
+                (
+                    json!({"repo":id,"state":"unavailable","error":e.code}),
+                    false,
+                )
+            });
+            notify |= send;
+            if mode != "pending" || row["pending"] == true || row["alert"] == true {
+                states.push(row)
+            }
+        }
+    }
+    if notify {
+        doctor::fire_webhook(&home, "driver-guard", "driver_recovery", "cli", None, true);
+    }
+    Ok(json!({"drivers":states,"notification_attempted":notify}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Connection, Guard) {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at,interaction_mode,payload_json);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at);
+        CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,resolved_at);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id,completed_at);
+        INSERT INTO orchestration_v2_projection_threads VALUES('t','p',NULL,NULL,'default','{}');
+        INSERT INTO orchestration_v2_projection_runs VALUES('t','r',1,'completed','1970-01-01T00:16:40.000Z');").unwrap();
+        (
+            c,
+            Guard {
+                root: ".".into(),
+                thread: "t".into(),
+                project: "p".into(),
+                human: String::new(),
+                hold: false,
+                receipts: vec![],
+            },
+        )
+    }
+    #[test]
+    fn interrupted_is_not_a_crash() {
+        let (c, mut g) = fixture();
+        let s = observe(&c, "t").unwrap();
+        assert_eq!(reason(&g, &s, true, 1119), "grace");
+        assert_eq!(reason(&g, &s, true, 1120), "ready");
+        assert_eq!(reason(&g, &s, false, 1200), "no_next");
+        g.hold = true;
+        assert_eq!(reason(&g, &s, true, 1200), "held");
+        g.hold = false;
+        for status in [
+            "interrupted",
+            "cancelled",
+            "rolled_back",
+            "unknown",
+            "failed",
+            "running",
+            "waiting",
+            "queued",
+        ] {
+            c.execute(
+                "UPDATE orchestration_v2_projection_runs SET status=?1",
+                [status],
+            )
+            .unwrap();
+            assert_eq!(
+                reason(&g, &observe(&c, "t").unwrap(), true, 1200) == "ready",
+                status == "failed"
+            );
+        }
+    }
+
+    #[test]
+    fn always_recheck_after_delivery() {
+        for change in [
+            "INSERT INTO orchestration_v2_projection_runs VALUES('t','q',2,'queued',NULL)",
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES('t',NULL)",
+            "INSERT INTO orchestration_v2_projection_subagents VALUES('t',NULL)",
+            "UPDATE orchestration_v2_projection_threads SET archived_at=1",
+            "UPDATE orchestration_v2_projection_threads SET deleted_at=1",
+            "UPDATE orchestration_v2_projection_threads SET interaction_mode='plan'",
+            "UPDATE orchestration_v2_projection_threads SET project_id='other'",
+            r#"UPDATE orchestration_v2_projection_threads SET payload_json='{"settledAt":1}'"#,
+            r#"UPDATE orchestration_v2_projection_threads SET payload_json='{"snoozedAt":1}'"#,
+            r#"INSERT INTO orchestration_v2_projection_messages VALUES('t','m','user',1,'{"createdBy":"user"}')"#,
+        ] {
+            let (c, g) = fixture();
+            assert_eq!(reason(&g, &observe(&c, "t").unwrap(), true, 2000), "ready");
+            c.execute_batch(change).unwrap();
+            assert_ne!(
+                reason(&g, &observe(&c, "t").unwrap(), true, 2000),
+                "ready",
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_after_restart() {
+        let (_, mut g) = fixture();
+        assert!(signal(&mut g, "r", 2000));
+        let mut g: Guard = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        assert!(!signal(&mut g, "r", 2001));
+        assert!(signal(&mut g, "r", 2900));
+        assert!(!signal(&mut g, "r", 3800));
+        assert!(signal(&mut g, "r2", 3900));
+        assert!(signal(&mut g, "r3", 4100));
+        assert!(!signal(&mut g, "r4", 4300));
+        assert!(signal(&mut g, "r4", 8100));
+    }
+}

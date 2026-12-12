@@ -161,7 +161,7 @@ fn post_webhook_curl(url: &str, body_json: &str, max_time_s: u64) {
     }
 }
 
-fn fire_webhook(
+pub(crate) fn fire_webhook(
     ltg_home: &Path,
     issue_id: &str,
     kind: &str,

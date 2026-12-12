@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod db;
 pub mod doctor;
 pub mod git;
+mod guard;
 pub mod hook;
 pub mod mcp;
 pub mod orca;
@@ -23,6 +24,9 @@ const USAGE: &str = "usage: ltg <command>
   mcp
   init [--cwd <dir>] (--goal <text> | --goal-file <p>) (--rules <text> | --rules-file <p>)
   trust [--cwd <dir>]
+  guard enable --project <id> --thread <id> [--cwd <dir>]
+  guard hold|resume|alert [--cwd <dir>]
+  guard status|scan|pending
   status [--cwd <dir>] [--days <n>] [--json]
   x [--timeout <s>] [--check <id>] [--attempt <id>] [--cwd <dir>] (--ps1-b64 <b64> | -- <exe> <args...>)
   slice <sha_prefix> [--cwd <dir>] [--lines A:B] [--grep RE] [-C <n>]
@@ -275,6 +279,21 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     1
                 }
             }
+        }
+        "guard" => {
+            let o = opts(rest, &["--cwd", "--project", "--thread"], &[], 1)?;
+            report(
+                cwd_of(&o)
+                    .and_then(|cwd| {
+                        guard::command(
+                            &o.positional[0],
+                            &cwd,
+                            o.get("--project"),
+                            o.get("--thread"),
+                        )
+                    })
+                    .and_then(|v| pretty(&v)),
+            )
         }
         "init" => {
             let o = opts(
