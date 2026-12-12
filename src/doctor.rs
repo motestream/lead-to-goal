@@ -622,14 +622,12 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
         .filter(|m| !acked_removed.contains(m.as_str()))
         .collect();
 
-    let has_drift = repos
-        .iter()
-        .any(|r| !r.schema_drift.is_empty() || !r.warnings.is_empty());
-    let has_actionable = !issues.is_empty()
-        || new_panic_bytes > 0
-        || !new_models.is_empty()
-        || !removed_models.is_empty()
-        || has_drift;
+    let has_actionable = is_actionable(
+        issues.len(),
+        new_panic_bytes,
+        new_models.len() + removed_models.len(),
+        &repos,
+    );
 
     let mut lines = vec![format!(
         "LTG DOCTOR · actionable={} · issues={} · new_models={} · removed_models={} · new_panic_bytes={} · repos={}",
@@ -696,6 +694,20 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
         repos,
         text: lines.join("\n"),
     })
+}
+
+// Warnings describe current operational state that `--ack` cannot clear, so
+// they stay visible in the report but never make it actionable.
+fn is_actionable(
+    issues: usize,
+    new_panic_bytes: u64,
+    model_changes: usize,
+    repos: &[RepoDoctorSummary],
+) -> bool {
+    issues > 0
+        || new_panic_bytes > 0
+        || model_changes > 0
+        || repos.iter().any(|r| !r.schema_drift.is_empty())
 }
 
 pub fn ack_doctor(ltg_home: &Path) -> LtgResult<DoctorAck> {
@@ -830,6 +842,29 @@ mod tests {
         assert!(rep2.issues.is_empty());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn warnings_alone_are_not_actionable_but_schema_drift_is() {
+        let repo = |drift: &[&str], warnings: &[&str]| RepoDoctorSummary {
+            repo_id: "r".into(),
+            repo_name: "r".into(),
+            inventory_stale: true,
+            schema_drift: drift.iter().map(|s| s.to_string()).collect(),
+            new_models: vec![],
+            removed_models: vec![],
+            infra_stalls_7d: 0,
+            overrides_7d: 0,
+            attempts_7d: 0,
+            open_reserved: 0,
+            warnings: warnings.iter().map(|s| s.to_string()).collect(),
+        };
+        let warned = [repo(&[], &["quota unknown or stale (pool)"])];
+        assert!(!is_actionable(0, 0, 0, &warned));
+        assert!(is_actionable(1, 0, 0, &warned));
+        assert!(is_actionable(0, 1, 0, &warned));
+        assert!(is_actionable(0, 0, 1, &warned));
+        assert!(is_actionable(0, 0, 0, &[repo(&["t3 schema"], &[])]));
     }
 
     #[test]
