@@ -311,16 +311,16 @@ max_ctx = 1000000
 price = [4.00, 20.00, 0.05]
 tags = ["vision"]
 
-# Main session only. Critical adds one effort step. Never rotate the driver on worker counts.
+# Main session only. Never rotate the driver on worker counts.
 [driver]
-rung1 = ["gpt-6.3-astra@medium", "gemini-4-neon@medium", "claude-opus-5-5@medium"]
-rung2 = ["gpt-6.3-astra@high", "gemini-4-neon@high", "claude-fable-5-2@high", "claude-opus-5-5@high"]
-rung3 = ["gpt-6.3-astra@high", "claude-fable-5-2@high", "gemini-4-neon@high", "claude-opus-5-5@high"]
+rung1 = ["gemini-4-neon@medium", "gpt-6.3-astra@medium", "claude-opus-5-5@medium"]
+rung2 = ["gemini-4-neon@high", "gpt-6.3-astra@high", "claude-fable-5-2@high", "claude-opus-5-5@high"]
+rung3 = ["gemini-4-neon@xhigh", "gpt-6.3-astra@xhigh", "claude-fable-5-2@xhigh", "claude-opus-5-5@xhigh"]
 
 # Ordered fitness ladders (exact 7 verb kinds: read, run, edit, experiment, view, review, design).
 # Within each rung, left-to-right order is fitness priority; "|" denotes equal-priority peers
 # rotated by 24h usage count in the project. Cost tier is governed by rung; pool health gates spill.
-# stakes = routine -> R1, high -> R2, critical -> R3 +1 effort step (with upward escalation on gate fail).
+# stakes = routine -> R1, high -> R2, critical -> R3 (retries advance rung and effort step).
 
 [ladders.read]
 rung1 = [
@@ -418,6 +418,6 @@ rung2 = [
     "claude-opus-5-5@high | gpt-6.3-astra@medium",
 ]
 rung3 = [
-    "gpt-6.3-astra@high",
-    "claude-fable-5-2@high | gemini-4-neon@xhigh",
+    "gpt-6.3-astra@xhigh",
+    "claude-fable-5-2@xhigh | gemini-4-neon@xhigh",
 ]

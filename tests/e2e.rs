@@ -126,7 +126,7 @@ fn driver_refresh_and_cross_host_handoffs() {
         w["driver"]["decision"]
             .as_str()
             .unwrap()
-            .contains("design/critical")
+            .contains("independent design challenge")
     );
     let same = wake(json!({"host":"t3","current_model":"gpt-6.3-astra","current_effort":"high"}));
     assert_eq!(same["catalog_changed"], false);
@@ -170,7 +170,14 @@ fn driver_refresh_and_cross_host_handoffs() {
     );
     let busy = wake(json!({"host":"t3","driver_mode":"routine"}));
     assert_eq!(busy["driver"]["action"], "defer");
+    assert_eq!(busy["driver"]["effort"], "medium");
+    assert!(busy["driver"]["decision"].is_null());
     assert!(busy["driver"]["t3_thread_configure"].is_null());
+    assert!(!busy["wakeup_text"].as_str().unwrap().contains("high_effort"));
+    let st = call("ltg_status", json!({}));
+    assert_eq!(st["metrics"]["rung_counts"]["r3"], 1);
+    assert_eq!(st["metrics"]["stakes_counts"]["critical"], 1);
+    assert!(st["text"].as_str().unwrap().contains("rungs 0/0/1 · stakes 0/0/1"));
 }
 
 #[test]

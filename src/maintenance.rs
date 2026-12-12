@@ -186,6 +186,10 @@ pub fn baseline(cwd: &Path, expected: &str, reason: &str) -> LtgResult<String> {
 
 #[test]
 fn upgrades_are_idempotent_and_preserve_custom_lines() {
+    assert!(
+        common::render_agents_md().lines().count() <= 25,
+        "AGENTS.md contract must stay compact (<=25 lines)"
+    );
     let text = common::render_agents_md()
         .replace("- Start each turn", "- Custom\n- Start each turn")
         .replace(" --attempt <id> --check <check_id>", " --check <id>");
@@ -193,4 +197,38 @@ fn upgrades_are_idempotent_and_preserve_custom_lines() {
     assert!(updated.contains("- Custom\n") && diff.contains("--attempt"));
     assert_eq!(migrate(&updated).unwrap().0, updated);
     assert!(migrate("custom").is_err());
+
+    // Migrating pre-change AGENTS.md removes retired boilerplate and preserves project-specific lines.
+    let old_contract = concat!(
+        "# Project Agent Contract (managed by ltg)\n",
+        "Do NOT edit `GOAL.md`, `RULES.md`, or `ltg.toml`. Do NOT read or print secrets, keys, tokens, or `.env*`.\n",
+        "Recursive delete is allowed only on literal subdirectories inside your active workspace/worktree.\n",
+        "\n",
+        "## If your prompt starts with `[ltg:<id>]` (Child Task)\n",
+        "- Work directly without spawning subagents. Read only scoped files (and linked `briefs/<id>.md` if needed).\n",
+        "- Run tests, builds, and noisy commands via `ltg x` (checks: `ltg x --attempt <id> --check <check_id>`; compound PS: `ltg x --ps1-b64 <utf16le-b64>`). Read spooled output with `ltg slice <sha12>`.\n",
+        "- For reviews report findings and close with --verdict approve|changes_requested --reviewed-hash <assigned_hash>. For waiting set --review-by <UTC> and describe the next check.\n",
+        "- Never poll long background jobs. Use English for code comments, commits, and reports unless overridden.\n",
+        "- Before exiting, run `ltg close <id> --status done|failed|waiting --summary \"<=10 lines: outcome, file:line, metrics, risks\"`.\n",
+        "\n",
+        "## Otherwise (Main Driver Thread)\n",
+        "- Start each turn with `ltg_wake(cwd, thread_id, current_model, current_effort, driver_mode)`. Use routine for mechanical work, standard by default, strategy for long plans, pivots or difficult decisions. On T3 pass fresh `orchestrator_capabilities` as capabilities_json on startup or refresh_capabilities=true. Orca auto-collects.\n",
+        "- Use ltg_status for same-turn checks. Resume from frontier, open receipts and recent_outcomes. Read specific attempts or host items only to fill a gap. Avoid paging through old conversations.\n",
+        "- Own the final decision. For strategy use design/critical to challenge alternatives, excluding your vendor when available. Record evidence, next gate and revisit condition via ltg_settle(action=frontier).\n",
+        "- Project custom rule.\n",
+        "- Reserve every delegation via `ltg_dispatch(kind=read|run|edit|experiment|view|review|design, stakes=routine|high|critical, stakes_reason?, attempt?, need?, exclude_vendors?)`; use `stakes=critical` on attempt 0 for project strategy, initial architecture, eval/reward methodology, or milestone gates (`run` never edits tracked files; for review supply parent_attempt_id or exclude_vendors). Dispatch via `delegate_task(mode=\"async\")` on T3 or `orca_worker_start` on Orca, batching independent calls, and wait reactively.\n",
+        "- Bind host receipts immediately via ltg_settle(action=bind), reconcile before retry and record scope and isolation_reason for shared work. Require independent review for critical edits.\n",
+        "- Escalate to the user ONLY for (a) a two-artifact preference/goal ambiguity choice, (b) an unautomatable judgment, or (c) an irreversible external action or `RULES.md` change.\n",
+        "\n",
+        "Optional lenses when stuck (never mandatory): Split, Quotient, Substitute, Cold Lens (blind cross-vendor `design` via `exclude_vendors`).\n",
+    );
+    let (migrated, _) = migrate(old_contract).unwrap();
+    assert!(migrated.contains("- Project custom rule.\n"));
+    assert!(migrated.contains("- Reserve every delegation via `ltg_dispatch`, dispatch async"));
+    assert!(!migrated.contains("stakes"));
+    assert!(!migrated.contains("Require independent review for critical edits."));
+    assert!(!migrated.contains("Avoid paging through old conversations."));
+    assert_eq!(migrated.matches("ltg close <id>").count(), 1);
+    assert!(migrated.lines().count() <= 25);
+    assert_eq!(migrate(&migrated).unwrap().0, migrated);
 }

@@ -16,13 +16,19 @@
 
 ## 2. Stakes-Based Starting Tier & Escalation
 
-Instead of forcing high-stakes tasks to start cheap and wait for failure, `ltg_dispatch` takes `stakes` (`routine | high | critical`) and `attempt` (0-based prior confirmed gate failures; never incremented on `infra_stall`):
+Instead of forcing high-stakes tasks to start cheap and wait for failure, `ltg_dispatch` takes `stakes` (`routine | high | critical`) and `attempt` (0-based prior confirmed gate failures; never incremented on `infra_stall`). Choose `stakes` along two axes — **required reasoning/output quality** and **error impact/reversibility**:
 
-- `level = base(stakes) + attempt` where `routine = 1`, `high = 2`, `critical = 4`
+- **`routine`** (default): well-scoped work where standard model capability suffices and errors are easy to catch or reverse (normal edits, reviews, reads, runs, follow-up fixes, routine experiments).
+- **`high`**: complex, subtle, or cross-cutting work where stronger reasoning/output quality materially improves the outcome or misses are costly.
+- **`critical`**: project-shaping or hard-to-reverse work where top-tier insight/quality sets the ceiling (strategy, core architecture, evaluation methodology, or final milestone gates). Requires a concise `stakes_reason` stating what higher quality is needed or what makes an error costly/hard to reverse compared with routine work.
+
+`require_review` is orthogonal to `stakes`: any `edit` can request an independent cross-vendor review with `require_review=true` without escalating `stakes` (`critical` edits always require review).
+
+- `level = base(stakes) + attempt` where `routine = 1`, `high = 2`, `critical = 3`
 - `start_rung = min(level, 3)`
 - `effort_steps = max(0, level - 3)` (advances within the selected model's `allowed_efforts`, capped at its ceiling)
 
-Thus `stakes = "critical"` on `attempt = 0` starts immediately at **Rung 3 + 1 effort step** (e.g., `xhigh`), requiring a 1-line `stakes_reason`.
+Thus `stakes = "critical"` on `attempt = 0` starts at **Rung 3's configured base effort** (`xhigh` for `design` and `strategy` driver; `high` for execution ladders such as `edit`, `experiment`, `run`, `view`, and `review` peers), and escalates one effort step per confirmed gate failure (`attempt >= 1`).
 
 ## 3. Within-Rung Selection & Specialty Tags
 
@@ -45,13 +51,13 @@ The optional top-level `[driver]` uses the same provider, quota, context and liv
 
 | Wake input | Main work | First choice | Other pools in order |
 | --- | --- | --- | --- |
-| `routine` | Report known results, reconcile queues | Astra 6.3 medium | Neon medium, Opus 5.5 medium |
-| `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Astra 6.3 high | Neon high, Fable 5.2 high |
-| `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Astra 6.3 xhigh | Fable 5.2 xhigh, Neon xhigh |
+| `routine` | Report known results, reconcile queues | Neon medium | Astra 6.3 medium, Opus 5.5 medium |
+| `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Neon high | Astra 6.3 high, Fable 5.2 high, Opus 5.5 high |
+| `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Neon xhigh | Astra 6.3 xhigh, Fable 5.2 xhigh, Opus 5.5 xhigh |
 
-If Astra 6.3 is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag or an open top-rung design also selects strategy. Quota profiles support [automatic refresh](operations.md). Manual inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
+If Neon is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag also selects strategy; open workers alone do not override the driver's requested `driver_mode`. Quota profiles support [automatic refresh](operations.md). Manual inputs come from `ltg quota set` or `ltg_settle(action="quota")`. Missing readings set `quota_stale` and do not imply measured capacity.
 
-The driver owns the final decision. It should request a `design` worker with `stakes=critical` and a concrete reason before settling a long plan, pivot, major evaluation change or contested decision. Exclude the **actual author's** underlying vendor to get an independent alternative when available. Compare assumptions, disconfirming evidence and cost of reversal. Save the choice, next measurable gate and trigger for reopening in `ltg_settle(action="frontier")`. Use `review` for independent verification of a concrete claim. Small, reversible sequencing stays with the driver.
+The driver owns the final decision. Before settling a long plan, pivot, major evaluation change or contested decision, dispatch an independent `design` challenge (excluding the **actual author's** underlying vendor when available; match `stakes` to required insight quality and decision impact). Compare assumptions, disconfirming evidence and cost of reversal. Save the choice, next measurable gate and trigger for reopening in `ltg_settle(action="frontier")`. Use `review` (or `require_review=true` on any `edit`) for independent verification of a concrete claim regardless of `stakes`. Small, reversible sequencing stays with the driver.
 
 Supply `current_model` and `current_effort` at wake. Respect explicit user choices with `driver_pinned=true`. Reserved or running work defers changes. After it drains, wake again.
 

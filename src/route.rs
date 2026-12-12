@@ -72,7 +72,7 @@ impl Stakes {
         match self {
             Self::Routine => 1,
             Self::High => 2,
-            Self::Critical => 4, // Rung 3 + 1 effort step (≈ xhigh) on attempt 0
+            Self::Critical => 3, // Starts at Rung 3's configured effort; retries escalate effort
         }
     }
 }
@@ -1428,17 +1428,37 @@ mod tests {
             "missing_stakes_reason"
         );
 
-        // With reason, attempt 0 starts at L4 -> Rung 3 +1 effort step (xhigh!).
+        // With reason, attempt 0 starts at L3 -> Rung 3's configured effort (design R3 = xhigh).
         let mut req = base_req("design");
         req.stakes = Stakes::Critical;
         req.stakes_reason = Some("initial project architecture".to_string());
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d.rung, 3);
-        assert_eq!(d.level, 4);
+        assert_eq!(d.level, 3);
         assert_eq!(d.model, "gpt-6.3-astra");
         assert_eq!(d.effort_value, "xhigh");
+        assert!(!d.effort_capped);
 
-        // Excluding anthropic and openai selects Google's neon at xhigh (capped from xhigh+1 -> xhigh).
+        // Retrying a critical design advances one effort step (xhigh -> max).
+        req.attempt = 1;
+        let d_retry = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_retry.level, 4);
+        assert_eq!(d_retry.effort_value, "max");
+
+        // Critical edit starts at Rung 3's configured high effort on attempt 0 and escalates on retry.
+        let mut edit_req = base_req("edit");
+        edit_req.stakes = Stakes::Critical;
+        edit_req.stakes_reason = Some("irreversible schema migration".to_string());
+        let d_edit = select_route(DEFAULT_MODELS_TOML, &edit_req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_edit.rung, 3);
+        assert_eq!(d_edit.level, 3);
+        assert_eq!(d_edit.effort_value, "high");
+        edit_req.attempt = 1;
+        let d_edit_retry = select_route(DEFAULT_MODELS_TOML, &edit_req, None, &quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_edit_retry.effort_value, "xhigh");
+
+        // Excluding anthropic and openai on critical design selects Google's neon at xhigh (capped on retry).
+        req.attempt = 1;
         req.exclude_vendors = vec!["anthropic".into(), "openai".into()];
         let d_g = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d_g.model, "gemini-4-neon");
@@ -1695,15 +1715,27 @@ mod tests {
             (Stakes::Critical, "xhigh"),
         ] {
             let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &[], now).unwrap();
-            assert_eq!(d.model, "gpt-6.3-astra");
-            assert_eq!(d.options_json["reasoningEffort"], effort);
+            assert_eq!(d.model, "gemini-4-neon");
+            assert_eq!(d.options_json["thought_level"], effort);
         }
-        let spent = [make_quota("codex-weekly", 2., now + 86400, now)];
+        let spent = [make_quota("gemini-weekly", 2., now + 86400, now)];
         for (stakes, model) in [
-            (Stakes::High, "gemini-4-neon"),
-            (Stakes::Critical, "claude-fable-5-2"),
+            (Stakes::High, "gpt-6.3-astra"),
+            (Stakes::Critical, "gpt-6.3-astra"),
         ] {
             let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent, now).unwrap();
+            assert_eq!(d.model, model);
+        }
+        let spent_both = [
+            make_quota("gemini-weekly", 2., now + 86400, now),
+            make_quota("codex-weekly", 2., now + 86400, now),
+        ];
+        for (stakes, model) in [
+            (Stakes::High, "claude-fable-5-2"),
+            (Stakes::Critical, "claude-fable-5-2"),
+        ] {
+            let d =
+                select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent_both, now).unwrap();
             assert_eq!(d.model, model);
         }
         let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
