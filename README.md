@@ -121,6 +121,9 @@ ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # 
 ltg upgrade [--cwd <dir>] [--apply]
 ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
 ltg reconcile --host t3|orca [--driver-thread <id>]
+ltg guard enable --project <id> --thread <id> [--cwd <dir>]
+ltg guard hold|resume|alert [--cwd <dir>]
+ltg guard status|scan|pending
 ltg quota refresh <alias> [--monitor]
 ltg quota use <alias|local>
 ltg quota set <pool> <rem_pct> <reset_iso>  # Update non-secret quota snapshot
@@ -134,6 +137,10 @@ ltg self-install [--from <path>]            # Atomic binary upgrade
 ```
 
 ---
+
+## Autonomous continuation
+
+For an autonomous goal, the driver keeps the next actionable step in its frontier and continues across milestones. On T3, the optional [local recovery guard](docs/driver-recovery.md) detects a lost continuation after the run ends. It needs an enrolled thread, a local monitor and a trusted webhook receiver. It leaves active work alone. Use `ltg guard hold` for an intentional pause.
 
 ## Routing Overview (`models.toml`, `schema = 3`)
 

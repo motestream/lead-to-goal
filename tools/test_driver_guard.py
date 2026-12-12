@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 
-def test(binary, tmp):
+def exercise(binary, tmp):
     requests = []
 
     class Receiver(BaseHTTPRequestHandler):
@@ -84,5 +84,5 @@ INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','202
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        test(str(Path(sys.argv[1]).resolve()), Path(tmp))
+        exercise(str(Path(sys.argv[1]).resolve()), Path(tmp))
     print("driver recovery and alert integration passed")
