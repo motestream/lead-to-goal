@@ -16,6 +16,8 @@ use std::{
 const FILE: &str = "driver-guard.json";
 const GRACE: u64 = 120;
 const RETRY: u64 = 900;
+// How long a due scheduled wake may lag before the guard stops deferring to it.
+const SCHEDULE_SLACK: u64 = 600;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Guard {
@@ -38,6 +40,7 @@ struct Snapshot {
     status: String,
     end: Option<u64>,
     blocked: bool,
+    wake_at: Option<u64>,
 }
 
 fn error(msg: &str) -> LtgError {
@@ -77,9 +80,32 @@ fn observe(db: &Connection, thread: &str) -> LtgResult<Snapshot> {
          ON r.thread_id=t.thread_id WHERE t.thread_id=?1 ORDER BY r.ordinal DESC LIMIT 1",
         [thread], |row| Ok(Snapshot{
             project:row.get(0)?, run:row.get(1)?, status:row.get(2)?,
-            end:row.get(3)?, human:row.get(4)?, blocked:row.get(5)?
+            end:row.get(3)?, human:row.get(4)?, blocked:row.get(5)?, wake_at:None
         })
-    )?)
+    )
+    .and_then(|mut s| {
+        s.wake_at = scheduled_wake(db, thread)?;
+        Ok(s)
+    })?)
+}
+
+// The earliest enabled host schedule that continues this thread. A driver that
+// booked its own wake is waiting on purpose, not lost. Older hosts lack the table.
+fn scheduled_wake(db: &Connection, thread: &str) -> rusqlite::Result<Option<u64>> {
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduled_tasks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT MIN(unixepoch(next_run_at)) FROM scheduled_tasks
+         WHERE thread_id=?1 AND enabled=1 AND thread_mode='continue' AND next_run_at IS NOT NULL",
+        [thread],
+        |r| r.get(0),
+    )
 }
 
 fn has_next(layout: &RepoLayout) -> LtgResult<bool> {
@@ -111,6 +137,9 @@ fn reason(g: &Guard, s: &Snapshot, next: bool, now: u64) -> &'static str {
     }
     if s.blocked {
         return "busy_or_blocked";
+    }
+    if s.wake_at.is_some_and(|at| at.saturating_add(SCHEDULE_SLACK) > now) {
+        return "scheduled";
     }
     if !next {
         return "no_next";
@@ -281,7 +310,7 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
     let mut state = reason(&g, &snapshot, next, now);
     let mut native = None;
     let mut diagnostic = false;
-    if matches!(state, "ready" | "busy_or_blocked" | "no_next")
+    if matches!(state, "ready" | "busy_or_blocked" | "no_next" | "scheduled")
         && let Some(end) = snapshot.end
         && end.saturating_add(GRACE) <= now
     {
@@ -317,7 +346,7 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
     let key = common::sha256_hex(snapshot.run.as_bytes());
     Ok((
         json!({"repo":layout.repo_id, "thread":g.thread,"project":g.project,
-        "run":snapshot.run,"status":snapshot.status,"state":state,"next":next,
+        "run":snapshot.run,"status":snapshot.status,"state":state,"next":next,"wake_at":snapshot.wake_at,
         "provider_health":native,"alert":alert || report_conflict,"pending":pending,"signal":send,
         "clientRequestId":format!("ltg-recover-{key}")}),
         send,
@@ -456,6 +485,26 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    #[test]
+    fn booked_wake_defers_recovery_until_overdue() {
+        let (c, g) = fixture();
+        c.execute_batch(
+            "CREATE TABLE scheduled_tasks(thread_id,enabled,thread_mode,next_run_at);
+        INSERT INTO scheduled_tasks VALUES('t',1,'continue','1970-01-01T01:00:00.000Z');
+        INSERT INTO scheduled_tasks VALUES('t',1,'new_thread','1970-01-01T00:30:00.000Z');
+        INSERT INTO scheduled_tasks VALUES('other',1,'continue','1970-01-01T00:30:00.000Z');",
+        )
+        .unwrap();
+        let s = observe(&c, "t").unwrap();
+        assert_eq!(s.wake_at, Some(3600));
+        assert_eq!(reason(&g, &s, true, 2000), "scheduled");
+        assert_eq!(reason(&g, &s, false, 2000), "scheduled");
+        assert_eq!(reason(&g, &s, true, 3600 + SCHEDULE_SLACK - 1), "scheduled");
+        assert_eq!(reason(&g, &s, true, 3600 + SCHEDULE_SLACK), "ready");
+        c.execute_batch("UPDATE scheduled_tasks SET enabled=0").unwrap();
+        assert_eq!(reason(&g, &observe(&c, "t").unwrap(), true, 2000), "ready");
     }
 
     #[test]
