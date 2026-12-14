@@ -919,6 +919,32 @@ fn settle_bind_missing_branch_is_invalid_arguments_not_harness_error() {
 }
 
 #[test]
+fn wake_malformed_capabilities_json_is_invalid_arguments_not_harness_error() {
+    let s = Scenario::new();
+    let err = s.call(
+        "ltg_wake",
+        json!({"host":"t3","capabilities_json":"{\"providers\":[]}}"}),
+    );
+    assert_eq!(err["result"]["isError"], true);
+    let msg = err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("invalid_arguments") && msg.contains("capabilities_json"), "unexpected error: {msg}");
+    assert!(!msg.contains("json_error"), "must not emit json_error: {msg}");
+
+    let doctor_out = Command::new(bin())
+        .args(["doctor", "--json"])
+        .env("LTG_HOME", &s.home)
+        .output()
+        .unwrap();
+    assert!(doctor_out.status.success());
+    let doc: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(
+        doc["issues"].as_array().unwrap().len(),
+        0,
+        "malformed caller capabilities must not record a harness_error: {doc}"
+    );
+}
+
+#[test]
 fn quota_exhausted_until_refresh_without_reset_blocks_route_and_clears_on_refresh() {
     let s = Scenario::new();
     let caps = json!({

@@ -653,7 +653,12 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     let caps_key = format!("capabilities_{}", host.as_str());
     let mut refreshed = false;
     if let Some(caps) = args.get("capabilities_json").filter(|v| !v.is_null()) {
-        let parsed = caps.as_str().map(serde_json::from_str).transpose()?;
+        let parsed = caps.as_str().map(serde_json::from_str::<Value>).transpose().map_err(|e| {
+            LtgError::new(
+                "invalid_arguments",
+                format!("Missing or invalid capabilities_json: {e}. Pass the orchestrator_capabilities result unchanged as one JSON object."),
+            )
+        })?;
         let val = parsed.as_ref().unwrap_or(caps);
         catalog::record(conn, host, &stamp, val)?;
         refreshed = true;
