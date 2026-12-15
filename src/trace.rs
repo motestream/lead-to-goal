@@ -9,6 +9,7 @@ use std::path::Path;
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
 const TURNS: &str = "orchestration_v2_projection_provider_turns";
 const ITEMS: &str = "orchestration_v2_projection_turn_items";
+const PROVIDER_THREADS: &str = "orchestration_v2_projection_provider_threads";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngestReport {
@@ -75,6 +76,13 @@ pub fn driver_snapshot(path: &Path, thread: &str, session: &str) -> Option<Inges
             report.prompt_known = true;
         }
     }
+    if !report.prompt_known
+        && report.driver_session_turns > 0
+        && let Some(tokens) = provider_thread_context_tokens(&conn, thread, session)
+    {
+        report.driver_last_prompt_tok = tokens;
+        report.prompt_known = true;
+    }
     (report.prompt_known || report.driver_cum_uncached_in_tok > 0).then_some(report)
 }
 
@@ -140,13 +148,7 @@ pub fn ingest_t3_trace(
     report.subagents_seen = batch.subagents.iter().filter(|s| !s.reconcile_only).count();
     report.turns_seen = batch.turns.len();
     let driver_source = &batch.turns;
-    let latest_driver_session: Option<&str> = driver_thread_id.and_then(|dtid| {
-        driver_source
-            .iter()
-            .filter(|t| t.thread == dtid)
-            .max_by_key(|t| (t.rowid, t.ordinal))
-            .map(|t| t.provider_thread.as_str())
-    });
+    let latest_driver_session = latest_driver_session(driver_source, driver_thread_id);
     if let Some(ptid) = latest_driver_session.filter(|s| !s.is_empty()) {
         report.driver_provider_thread_id = Some(ptid.to_string());
     }
@@ -172,6 +174,12 @@ pub fn ingest_t3_trace(
             report.prompt_known = true;
             last_driver_key = Some(key);
         }
+    }
+    if !report.prompt_known
+        && let Some(tokens) = batch.driver_context_tokens.filter(|n| *n > 0)
+    {
+        report.driver_last_prompt_tok = tokens;
+        report.prompt_known = true;
     }
     let tx = state_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let repo_id: Option<String> = tx
@@ -374,8 +382,53 @@ struct TurnItem {
 struct TraceBatch {
     subagents: Vec<Subagent>,
     turns: Vec<ProviderTurn>,
-
+    driver_context_tokens: Option<i64>,
     items: Vec<TurnItem>,
+}
+
+fn latest_driver_session<'a>(
+    turns: &'a [ProviderTurn],
+    driver_thread_id: Option<&str>,
+) -> Option<&'a str> {
+    let dtid = driver_thread_id?;
+    turns
+        .iter()
+        .filter(|t| t.thread == dtid)
+        .max_by_key(|t| (t.rowid, t.ordinal))
+        .map(|t| t.provider_thread.as_str())
+}
+
+fn context_usage_tokens(payload: &str) -> Option<i64> {
+    let data: Value = serde_json::from_str(payload).ok()?;
+    let ctx = &data["contextUsage"];
+    ctx["inputTokens"]
+        .as_i64()
+        .or_else(|| ctx["usedTokens"].as_i64())
+        .filter(|n| *n > 0)
+}
+
+/// Optional fallback for providers (e.g. Antigravity) that report current context size
+/// on the provider-thread projection instead of per-turn `tokenUsage`.
+fn provider_thread_context_tokens(
+    conn: &Connection,
+    thread_id: &str,
+    provider_thread_id: &str,
+) -> Option<i64> {
+    if thread_id.is_empty() || provider_thread_id.is_empty() {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT payload_json FROM {PROVIDER_THREADS}
+             WHERE thread_id = ?1 AND provider_thread_id = ?2
+             LIMIT 1"
+        ))
+        .ok()?;
+    let payload: Option<String> = stmt
+        .query_row(params![thread_id, provider_thread_id], |row| row.get(0))
+        .optional()
+        .ok()??;
+    context_usage_tokens(payload.as_deref()?)
 }
 
 fn read_trace(
@@ -527,6 +580,11 @@ fn read_trace(
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        if let Some(dtid) = driver_thread_id
+            && let Some(ptid) = latest_driver_session(&batch.turns, Some(dtid))
+        {
+            batch.driver_context_tokens = provider_thread_context_tokens(&conn, dtid, ptid);
+        }
     }
     if has_columns(
         &conn,
@@ -1020,5 +1078,106 @@ mod tests {
 
         assert_eq!(fx.ingest().attempts_updated, 1);
         assert_eq!(status_of(&fx.state, "a0012"), "closed");
+    }
+
+    #[test]
+    fn falls_back_to_provider_thread_context_usage_when_turn_prompt_is_absent() {
+        let mut fx = Fixture::new();
+        let source = fx.open_fixture_source();
+        source
+            .execute_batch(
+                "ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN provider_thread_id TEXT;
+                 CREATE TABLE orchestration_v2_projection_provider_threads (
+                     provider_thread_id TEXT PRIMARY KEY,
+                     thread_id TEXT,
+                     payload_json TEXT
+                 );",
+            )
+            .unwrap();
+        // Old rolled-out session with huge contextUsage (must be ignored once pt-cur is active).
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, provider_thread_id, ordinal, status, completed_at, payload_json)
+                 VALUES ('t0', 'driver', 'pt-old', 1, 'completed', '2026-05-01T10:00:00Z', ?1)",
+                params![json!({"turnTokenUsage":{"inputTokens":900_000,"cachedInputTokens":850_000}}).to_string()],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-old', 'driver', ?1)",
+                params![json!({"contextUsage":{"usedTokens":500_000,"maxTokens":1_048_576}}).to_string()],
+            )
+            .unwrap();
+        // Active Antigravity-style session: no per-turn tokenUsage, only provider_threads.contextUsage.
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, provider_thread_id, ordinal, status, completed_at, payload_json)
+                 VALUES ('t1', 'driver', 'pt-cur', 1, 'completed', '2026-05-01T11:00:00Z', ?1)",
+                params![json!({"turnTokenUsage":{"inputTokens":1_200_000,"cachedInputTokens":1_150_000,"outputTokens":4_000}}).to_string()],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-cur', 'driver', ?1)",
+                params![json!({"contextUsage":{"usedTokens":277_161,"maxTokens":1_048_576}}).to_string()],
+            )
+            .unwrap();
+        drop(source);
+
+        let report = fx.ingest();
+        assert!(report.schema_drift.is_empty());
+        assert_eq!(report.driver_provider_thread_id.as_deref(), Some("pt-cur"));
+        assert!(report.prompt_known);
+        assert_eq!(report.driver_last_prompt_tok, 277_161);
+        assert_eq!(report.driver_cum_uncached_in_tok, 50_000);
+
+        let snap = driver_snapshot(&fx.path, "driver", "pt-cur").unwrap();
+        assert!(snap.prompt_known);
+        assert_eq!(snap.driver_last_prompt_tok, 277_161);
+        assert!(driver_snapshot(&fx.path, "driver", "pt-old").is_none());
+
+        // Turn-level tokenUsage takes precedence over provider_threads.contextUsage when present.
+        let source = Connection::open(&fx.path).unwrap();
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, provider_thread_id, ordinal, status, completed_at, payload_json)
+                 VALUES ('t2', 'driver', 'pt-cur', 2, 'completed', '2026-05-01T11:05:00Z', ?1)",
+                params![json!({"tokenUsage":{"inputTokens":180_500},"turnTokenUsage":{"inputTokens":200_000,"cachedInputTokens":180_000}}).to_string()],
+            )
+            .unwrap();
+        drop(source);
+
+        let report = fx.ingest();
+        assert!(report.prompt_known);
+        assert_eq!(report.driver_last_prompt_tok, 180_500);
+        let snap = driver_snapshot(&fx.path, "driver", "pt-cur").unwrap();
+        assert_eq!(snap.driver_last_prompt_tok, 180_500);
+
+        // Fresh session with usedTokens = 0 keeps prompt_known = false.
+        let source = Connection::open(&fx.path).unwrap();
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_turns
+                 (provider_turn_id, thread_id, provider_thread_id, ordinal, status, completed_at, payload_json)
+                 VALUES ('t3', 'driver', 'pt-fresh', 1, 'running', NULL, '{}')",
+                [],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-fresh', 'driver', ?1)",
+                params![json!({"contextUsage":{"usedTokens":0,"maxTokens":1_048_576}}).to_string()],
+            )
+            .unwrap();
+        drop(source);
+
+        let report = fx.ingest();
+        assert_eq!(report.driver_provider_thread_id.as_deref(), Some("pt-fresh"));
+        assert!(!report.prompt_known);
+        assert_eq!(report.driver_last_prompt_tok, 0);
+        assert!(driver_snapshot(&fx.path, "driver", "pt-fresh").is_none());
     }
 }
