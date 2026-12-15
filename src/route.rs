@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 const STALE_QUOTA_SECS: u64 = 6 * 3600;
 const SECS_PER_DAY: f64 = 86_400.0;
 const EXPECTED_SCHEMA: u32 = 3;
+const HEADROOM_BUCKET_WIDTH: f64 = 0.15;
+const HEADROOM_BUCKET_MIN: f64 = 0.75;
+const HEADROOM_BUCKET_MAX: f64 = 2.50;
+const SURPLUS_G0_MAX_HEADROOM: f64 = 1.00;
+const SURPLUS_G1_MIN_HEADROOM: f64 = 1.00;
+const SURPLUS_MIN_HEADROOM_GAP: f64 = 0.25;
 
 /// Exact supported task kinds: `(kind, role, default_isolation)`.
 /// Clean-break v3 taxonomy — no legacy aliases.
@@ -361,6 +367,14 @@ pub fn pace_headroom(
     let rem_secs = reset_epoch_secs.saturating_sub(now_epoch_secs) as f64;
     let f_rem = (rem_secs / window_secs).clamp(0.05, 1.0);
     (remaining_pct.max(0.0) / 100.0) / f_rem
+}
+
+fn headroom_priority_rank(band: PoolBand, headroom: f64) -> i32 {
+    if band != PoolBand::Ok || !headroom.is_finite() {
+        return 0;
+    }
+    let clamped = headroom.clamp(HEADROOM_BUCKET_MIN, HEADROOM_BUCKET_MAX);
+    -(((clamped + 1e-9) / HEADROOM_BUCKET_WIDTH).floor() as i32)
 }
 
 pub fn c_eff_for_effort(price: [f64; 3], effort: &str) -> f64 {
@@ -755,7 +769,7 @@ fn evaluate_model_pools(
     }
 
     let mut pools = spec.quota_pools.clone();
-    for prefix in ["codex", "gemini"] {
+    for prefix in ["codex", "gemini", "claude"] {
         let short = format!("{prefix}-5h");
         if pools.contains(&format!("{prefix}-weekly"))
             && quotas.iter().any(|q| {
@@ -923,19 +937,6 @@ fn select(
     quotas: &[QuotaEntry], uses_24h: &HashMap<String, usize>, now_epoch_secs: u64,
     (role, default_isolation): (&str, &str),
 ) -> LtgResult<RouteDecision> {
-    if req.stakes != Stakes::Routine
-        && req
-            .stakes_reason
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-    {
-        return Err(LtgError::new(
-            "missing_stakes_reason",
-            format!("stakes='{}' requires a non-empty stakes_reason", req.stakes.as_str()),
-        ));
-    }
     if let Some(ref tag) = req.need
         && !VALID_NEEDS.contains(&tag.as_str())
     {
@@ -983,18 +984,6 @@ fn select(
     let excluded: HashSet<&str> = req.exclude_vendors.iter().map(String::as_str).collect();
 
     if let Some(ref ov_model) = req.override_model {
-        if req
-            .override_reason
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(LtgError::new(
-                "missing_override_reason",
-                "override_model requires a non-empty override_reason",
-            ));
-        }
         let spec = catalog
             .models
             .iter()
@@ -1083,18 +1072,6 @@ fn select(
 
     if let Some(ref ov_eff) = req.override_effort {
         validate_effort_name(ov_eff)?;
-        if req
-            .override_reason
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(LtgError::new(
-                "missing_override_reason",
-                "override_effort requires a non-empty override_reason",
-            ));
-        }
     }
 
     // Search upward from start_rung first. Only Routine tasks may degrade downward if upward rungs fail.
@@ -1117,9 +1094,12 @@ fn select(
             effort_capped: bool,
             band: PoolBand,
             headroom: f64,
+            headroom_rank: i32,
             stale: bool,
             need_miss: bool,
             group_index: usize,
+            effective_group_index: usize,
+            surplus_promoted: bool,
             uses_24h: usize,
             peer_index: usize,
             instance_index: usize,
@@ -1202,9 +1182,12 @@ fn select(
                         effort_capped,
                         band,
                         headroom,
+                        headroom_rank: headroom_priority_rank(band, headroom),
                         stale,
                         need_miss,
                         group_index,
+                        effective_group_index: group_index,
+                        surplus_promoted: false,
                         uses_24h: model_uses,
                         peer_index,
                         instance_index: cur_inst,
@@ -1217,11 +1200,41 @@ fn select(
             continue;
         }
 
+        if role != "driver" && req.stakes != Stakes::Critical {
+            let best_g0_headroom = eligible
+                .iter()
+                .filter(|c| {
+                    c.band == PoolBand::Ok
+                        && !c.need_miss
+                        && c.group_index == 0
+                        && c.headroom.is_finite()
+                })
+                .map(|c| c.headroom)
+                .reduce(f64::max);
+            if let Some(g0_h) = best_g0_headroom
+                && g0_h < SURPLUS_G0_MAX_HEADROOM
+            {
+                for cand in &mut eligible {
+                    if cand.group_index == 1
+                        && cand.band == PoolBand::Ok
+                        && !cand.need_miss
+                        && cand.headroom.is_finite()
+                        && cand.headroom >= SURPLUS_G1_MIN_HEADROOM
+                        && cand.headroom - g0_h >= SURPLUS_MIN_HEADROOM_GAP - 1e-9
+                    {
+                        cand.effective_group_index = 0;
+                        cand.surplus_promoted = true;
+                    }
+                }
+            }
+        }
+
         eligible.sort_by_key(|c| {
             (
                 c.band,
                 c.need_miss,
-                c.group_index,
+                c.effective_group_index,
+                c.headroom_rank,
                 c.uses_24h,
                 c.peer_index,
                 c.instance_index,
@@ -1239,8 +1252,13 @@ fn select(
         } else {
             String::new()
         };
+        let group_str = if best.surplus_promoted {
+            format!("g{}->g0", best.group_index)
+        } else {
+            format!("g{}", best.group_index)
+        };
         let mut rationale = format!(
-            "{} L{}/R{} stakes={}{} | pick {}:{}@{} [{}{}, g{}, uses24h={}]",
+            "{} L{}/R{} stakes={}{} | pick {}:{}@{} [{}{}, {}, uses24h={}]",
             req.kind,
             level,
             rung_num,
@@ -1251,7 +1269,7 @@ fn select(
             best.effort,
             best.band.as_str(),
             hr_str,
-            best.group_index,
+            group_str,
             best.uses_24h,
         );
         if degraded {
@@ -1412,11 +1430,11 @@ mod tests {
         let exp = select_route(DEFAULT_MODELS_TOML, &base_req("experiment"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(exp.model, "gpt-6.2-sol");
 
-        // Run R1 uses shared isolation and cheap fast tier (hydrogen/terra at low).
+        // Run R1 uses shared isolation and reliable medium-effort fast tier (hydrogen/terra/sonnet at medium).
         let run = select_route(DEFAULT_MODELS_TOML, &base_req("run"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(run.isolation, "shared");
         assert_eq!(run.model, "gemini-4-hydrogen");
-        assert_eq!(run.effort_value, "low");
+        assert_eq!(run.effort_value, "medium");
     }
 
     #[test]
@@ -1424,14 +1442,14 @@ mod tests {
         let now = 1_800_000_000;
         let quotas = healthy_quotas(now);
 
-        // Missing stakes_reason for critical is rejected.
-        let mut bad = base_req("design");
-        bad.stakes = Stakes::Critical;
+        // stakes_reason is optional so frontier models are not bogged down in boilerplate.
+        let mut bare = base_req("design");
+        bare.stakes = Stakes::Critical;
         assert_eq!(
-            select_route(DEFAULT_MODELS_TOML, &bad, None, &quotas, &HashMap::new(), now)
-                .unwrap_err()
-                .code,
-            "missing_stakes_reason"
+            select_route(DEFAULT_MODELS_TOML, &bare, None, &quotas, &HashMap::new(), now)
+                .unwrap()
+                .rung,
+            3
         );
 
         // With reason, attempt 0 starts at L3 -> Rung 3's configured effort (design R3 = xhigh).
@@ -1977,5 +1995,270 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d_refreshed.model, "google-ai-plan/gemini-4-neon");
+    }
+
+    #[test]
+    fn within_group_headroom_bucket_prefers_surplus_peer_and_rotates_within_bucket() {
+        let now = 1_800_000_000;
+        let full_week = now + 7 * 86_400; // f_rem = 1.0 -> headroom == remaining_pct / 100
+
+        // In design R3 g0 (gpt-6.3-astra | claude-fable-5-2 | gemini-4-neon), claude has headroom
+        // 1.00 (bucket 6) while codex and gemini have 0.80 (bucket 5). Claude wins even with higher uses.
+        let skewed_quotas = vec![
+            make_quota("codex-weekly", 80.0, full_week, now),
+            make_quota("claude-weekly", 100.0, full_week, now),
+            make_quota("claude-fable-weekly", 100.0, full_week, now),
+            make_quota("gemini-weekly", 80.0, full_week, now),
+        ];
+        let mut req = base_req("design");
+        req.stakes = Stakes::Critical;
+        let mut uses = HashMap::new();
+        uses.insert("claude-fable-5-2".to_string(), 5);
+        let d = select_route(DEFAULT_MODELS_TOML, &req, None, &skewed_quotas, &uses, now).unwrap();
+        assert_eq!(d.model, "claude-fable-5-2");
+
+        // When codex and claude are in the same 0.15 headroom bucket (0.92 vs 1.00 -> both bucket 6)
+        // while gemini remains in bucket 5 (0.80), local 24h uses rotates cleanly back to gpt-6.3-astra.
+        let near_equal_quotas = vec![
+            make_quota("codex-weekly", 92.0, full_week, now),
+            make_quota("claude-weekly", 100.0, full_week, now),
+            make_quota("claude-fable-weekly", 100.0, full_week, now),
+            make_quota("gemini-weekly", 80.0, full_week, now),
+        ];
+        let d_rot =
+            select_route(DEFAULT_MODELS_TOML, &req, None, &near_equal_quotas, &uses, now).unwrap();
+        assert_eq!(d_rot.model, "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn non_critical_surplus_soft_spill_promotes_g1_without_affecting_critical_driver_or_g2() {
+        let now = 1_800_000_000;
+        let half_week = now + 302_400; // f_rem = 0.50 -> headroom = 2 * remaining_pct / 100
+
+        // codex h = 0.84 (< 1.00), claude h = 1.60 (>= 1.00, gap = 0.76 >= 0.25), gemini h = 0.90.
+        let surplus_quotas = vec![
+            make_quota("codex-weekly", 42.0, half_week, now),
+            make_quota("gemini-weekly", 45.0, half_week, now),
+            make_quota("claude-weekly", 80.0, half_week, now),
+            make_quota("claude-fable-weekly", 80.0, half_week, now),
+            make_quota("google-ai-plan-monthly", 45.0, now + 1_296_000, now),
+        ];
+
+        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-4-neon, max h=0.90 < 1.00) soft-spills
+        // to g1 claude-sonnet-5-5 (h=1.60, gap=0.70 >= 0.25).
+        let d_exp = select_route(
+            DEFAULT_MODELS_TOML,
+            &base_req("experiment"),
+            None,
+            &surplus_quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_exp.model, "claude-sonnet-5-5");
+        assert!(d_exp.rationale.contains("g1->g0"), "rationale={}", d_exp.rationale);
+
+        // If g0 is at or above pace (h >= 1.00), g0 stays primary even if g1 has much higher headroom.
+        let on_pace_quotas = vec![
+            make_quota("codex-weekly", 55.0, half_week, now),  // h = 1.10
+            make_quota("gemini-weekly", 55.0, half_week, now), // h = 1.10
+            make_quota("claude-weekly", 100.0, half_week, now), // h = 2.00
+            make_quota("claude-fable-weekly", 100.0, half_week, now),
+        ];
+        let d_keep = select_route(
+            DEFAULT_MODELS_TOML,
+            &base_req("experiment"),
+            None,
+            &on_pace_quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_keep.model, "gpt-6.2-sol");
+
+        // experiment R1 (routine) with anthropic excluded: g2 is gemini-4-hydrogen (g2 last-resort),
+        // which must NOT be soft-promoted ahead of g0 even if codex is behind pace and gemini has surplus.
+        let gemini_surplus = vec![
+            make_quota("codex-weekly", 42.0, half_week, now),   // h = 0.84
+            make_quota("gemini-weekly", 80.0, half_week, now),  // h = 1.60
+            make_quota("claude-weekly", 42.0, half_week, now),  // h = 0.84
+            make_quota("claude-fable-weekly", 42.0, half_week, now),
+        ];
+        let mut read_g2 = base_req("read");
+        read_g2.est_ctx_tok = 150_000; // skips Haiku (100k cap), leaving g1=luna (h=0.84) and g2=flash-lite
+        let g2_quotas = vec![
+            make_quota("codex-weekly", 42.0, half_week, now), // h = 0.84
+            make_quota("google-ai-plan-monthly", 90.0, now + 1_296_000, now), // h = 1.80
+        ];
+        let d_g2 = select_route(
+            DEFAULT_MODELS_TOML,
+            &read_g2,
+            None,
+            &g2_quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_g2.model, "gpt-6-luna");
+
+        // experiment R3 (critical): g0=(gpt-6.3-astra | claude-fable-5-2, max h=0.84) must NOT
+        // soft-spill to g1 gemini-4-neon (h=1.60) because critical stakes never soft-spill.
+        let mut crit_exp = base_req("experiment");
+        crit_exp.stakes = Stakes::Critical;
+        let d_crit = select_route(
+            DEFAULT_MODELS_TOML,
+            &crit_exp,
+            None,
+            &gemini_surplus,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_crit.model, "gpt-6.3-astra");
+
+        // driver must NOT soft-spill from g0 (gemini-4-neon, h=0.90) to g2 (claude-fable-5-2, h=1.60).
+        let caps = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2", "claude-opus-5-5"]},
+            {"providerInstanceId":"antigravity","models":["gemini-4-neon"]}
+        ]});
+        let d_drv = select_driver(
+            DEFAULT_MODELS_TOML,
+            Stakes::High,
+            2_000,
+            &caps,
+            &surplus_quotas,
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_drv.model, "gemini-4-neon");
+    }
+
+    #[test]
+    fn default_catalog_satisfies_recalibration_portfolio_invariants() {
+        let catalog = load_catalog(DEFAULT_MODELS_TOML).unwrap();
+        let now = 1_800_000_000;
+        let quotas = healthy_quotas(now);
+
+        let vendor_of = |logical: &str| -> &str {
+            catalog
+                .models
+                .iter()
+                .find(|m| m.key() == logical || m.id == logical)
+                .expect("cataloged model")
+                .underlying_vendor
+                .as_str()
+        };
+        let pools_of = |logical: &str| -> Vec<&str> {
+            catalog
+                .models
+                .iter()
+                .filter(|m| m.key() == logical || m.id == logical)
+                .flat_map(|m| m.quota_pools.iter().map(String::as_str))
+                .collect()
+        };
+
+        // 1. Review anti-monopoly invariant: no rung may strand a 3rd vendor in g1 behind a 2-vendor g0,
+        // and all three active vendors must be reachable across single-vendor exclusions under healthy quotas.
+        let review_ladder = catalog.ladders.get("review").unwrap();
+        for r in 1..=3 {
+            let groups = review_ladder.rung(r);
+            let g0_vendors: HashSet<&str> = parse_group(&groups[0])
+                .unwrap()
+                .into_iter()
+                .map(|(m, _)| vendor_of(m))
+                .collect();
+            let later_vendors: HashSet<&str> = groups[1..]
+                .iter()
+                .flat_map(|g| parse_group(g).unwrap())
+                .map(|(m, _)| vendor_of(m))
+                .filter(|v| !g0_vendors.contains(v))
+                .collect();
+            assert!(
+                g0_vendors.len() != 2 || later_vendors.is_empty(),
+                "review.rung{r} strands {:?} behind 2-vendor g0 {:?}",
+                later_vendors,
+                g0_vendors
+            );
+
+            let stakes = match r {
+                1 => Stakes::Routine,
+                2 => Stakes::High,
+                _ => Stakes::Critical,
+            };
+            let mut reachable = HashSet::new();
+            for excl in ["openai", "google", "anthropic"] {
+                let mut uses = HashMap::new();
+                for _ in 0..4 {
+                    let mut req = base_req("review");
+                    req.stakes = stakes;
+                    req.exclude_vendors = vec![excl.into()];
+                    let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &uses, now)
+                        .unwrap();
+                    reachable.insert(d.underlying_vendor.clone());
+                    *uses.entry(d.model).or_insert(0) += 1;
+                }
+            }
+            for expected in ["openai", "google", "anthropic"] {
+                assert!(
+                    reachable.contains(expected),
+                    "review.rung{r} cannot reach vendor '{expected}' under healthy quotas (got {reachable:?})"
+                );
+            }
+        }
+
+        // 2. Active weekly pool coverage: every 7-day subscription pool must have g0 reachability
+        // in at least 2 core work ladder rungs (edit/review/design/experiment).
+        let core_kinds = ["edit", "review", "design", "experiment"];
+        for (pool_name, pool_spec) in &catalog.pools {
+            if pool_spec.window_days != 7 {
+                continue;
+            }
+            let mut g0_hits = 0usize;
+            for kind in core_kinds {
+                let ladder = catalog.ladders.get(kind).unwrap();
+                for r in 1..=3 {
+                    let g0 = &ladder.rung(r)[0];
+                    if parse_group(g0)
+                        .unwrap()
+                        .into_iter()
+                        .any(|(m, _)| pools_of(m).contains(&pool_name.as_str()))
+                    {
+                        g0_hits += 1;
+                    }
+                }
+            }
+            assert!(
+                g0_hits >= 2,
+                "weekly pool '{pool_name}' appears in only {g0_hits} core ladder g0 rungs (need >= 2)"
+            );
+        }
+
+        // 3. Dedicated multi-pool tier coverage (e.g., claude-fable-weekly): any dedicated pool
+        // paired with a broader weekly pool must appear in g0 of at least 2 Rung 3 ladders.
+        let mut dedicated_pools: HashSet<&str> = HashSet::new();
+        for spec in &catalog.models {
+            if spec.quota_pools.len() >= 2 {
+                for p in &spec.quota_pools[1..] {
+                    dedicated_pools.insert(p.as_str());
+                }
+            }
+        }
+        for pool_name in dedicated_pools {
+            let r3_g0_hits = catalog
+                .ladders
+                .values()
+                .filter(|ladder| {
+                    parse_group(&ladder.rung(3)[0])
+                        .unwrap()
+                        .into_iter()
+                        .any(|(m, _)| pools_of(m).contains(&pool_name))
+                })
+                .count();
+            assert!(
+                r3_g0_hits >= 2,
+                "dedicated pool '{pool_name}' appears in only {r3_g0_hits} Rung 3 g0 ladders (need >= 2)"
+            );
+        }
     }
 }

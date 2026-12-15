@@ -313,13 +313,15 @@ tags = ["vision"]
 
 # Main session only. Never rotate the driver on worker counts.
 [driver]
-rung1 = ["gemini-4-neon@medium", "gpt-6.3-astra@medium", "claude-opus-5-5@medium"]
+rung1 = ["gemini-4-neon@medium", "gpt-6.3-astra@medium", "claude-fable-5-2@medium", "claude-opus-5-5@medium"]
 rung2 = ["gemini-4-neon@high", "gpt-6.3-astra@high", "claude-fable-5-2@high", "claude-opus-5-5@high"]
 rung3 = ["gemini-4-neon@xhigh", "gpt-6.3-astra@xhigh", "claude-fable-5-2@xhigh", "claude-opus-5-5@xhigh"]
 
 # Ordered fitness ladders (exact 7 verb kinds: read, run, edit, experiment, view, review, design).
-# Within each rung, left-to-right order is fitness priority; "|" denotes equal-priority peers
-# rotated by 24h usage count in the project. Cost tier is governed by rung; pool health gates spill.
+# Within each rung, g0 is the benchmark primary / equivalence peer group ("|" = Pareto non-dominated
+# or near-tie <= 5pt peers balanced by pace headroom bucket then 24h project usage), g1 is the
+# qualified secondary group (exclusion, tight spill, and non-critical surplus soft-spill), and g2 is
+# last-resort fallback. See docs/routing-and-economics.md Section 7 for the recalibration rules.
 # stakes = routine -> R1, high -> R2, critical -> R3 (retries advance rung and effort step).
 
 [ladders.read]
@@ -329,61 +331,58 @@ rung1 = [
     "gemini-3.5-flash-lite@low",
 ]
 rung2 = [
-    "gemini-4-hydrogen@medium | gpt-6.1-terra@medium",
-    "claude-sonnet-5-5@medium",
+    "gemini-4-hydrogen@medium | claude-opus-5-5@medium",
+    "gpt-6.1-terra@medium",
 ]
 rung3 = [
-    "gemini-4-neon@medium | claude-opus-5-5@medium",
+    "gemini-4-neon@medium | claude-opus-5-5@high",
     "gpt-6.2-sol@medium",
 ]
 
 [ladders.run]
 rung1 = [
-    "gemini-4-hydrogen@low | gpt-6.1-terra@low",
-    "claude-haiku-5-5@low",
+    "gemini-4-hydrogen@medium | gpt-6.1-terra@medium | claude-sonnet-5-5@medium",
+    "claude-haiku-5-5@high",
 ]
 rung2 = [
-    "gpt-6.2-sol@medium",
-    "gemini-4-hydrogen@medium | claude-sonnet-5-5@medium",
+    "gemini-4-hydrogen@high | gpt-6.2-sol@medium | claude-sonnet-5-5@xhigh",
 ]
 rung3 = [
-    "gpt-6.3-astra@high | gemini-4-neon@high",
-    "claude-opus-5-5@high | gpt-6.2-sol@high",
+    "gemini-4-neon@high | gpt-6.3-astra@high | claude-sonnet-5-5@max",
+    "claude-fable-5-2@high | gpt-6.2-sol@high",
 ]
 
 [ladders.edit]
 rung1 = [
-    "gpt-6.2-sol@medium",
-    "gemini-4-hydrogen@medium | claude-sonnet-5-5@high",
+    "gpt-6.2-sol@medium | gemini-4-hydrogen@high | claude-sonnet-5-5@xhigh",
 ]
 rung2 = [
-    "gemini-4-neon@high",
+    "gemini-4-neon@high | claude-sonnet-5-5@max | gpt-6.3-astra@medium",
     "claude-opus-5-5@xhigh | gpt-6.2-sol@high",
 ]
 rung3 = [
-    "gpt-6.3-astra@high | claude-fable-5-2@high",
-    "gemini-4-neon@high",
+    "gpt-6.3-astra@high | claude-fable-5-2@high | gemini-4-neon@xhigh",
+    "claude-opus-5-5@max",
 ]
 
 [ladders.experiment]
 rung1 = [
-    "gpt-6.2-sol@medium",
-    "gpt-6.1-terra@medium | gemini-4-hydrogen@medium",
-    "claude-sonnet-5-5@high",
+    "gpt-6.2-sol@medium | gemini-4-neon@medium",
+    "claude-sonnet-5-5@xhigh",
+    "gemini-4-hydrogen@high",
 ]
 rung2 = [
-    "gemini-4-neon@high",
-    "gpt-6.2-sol@high | claude-opus-5-5@high",
+    "gemini-4-neon@high | gpt-6.2-sol@high | claude-opus-5-5@xhigh",
 ]
 rung3 = [
-    "gpt-6.3-astra@high",
-    "claude-fable-5-2@high | gemini-4-neon@xhigh",
+    "gpt-6.3-astra@high | claude-fable-5-2@high",
+    "gemini-4-neon@xhigh",
 ]
 
 [ladders.view]
 rung1 = [
     "gpt-6.1-terra@medium",
-    "claude-sonnet-5-5@medium | gemini-4-hydrogen@medium",
+    "claude-sonnet-5-5@high | gemini-4-hydrogen@medium",
 ]
 rung2 = [
     "claude-opus-5-5@high | gemini-4-neon@high",
@@ -391,21 +390,21 @@ rung2 = [
 ]
 rung3 = [
     "claude-fable-5-2@high | gpt-6.3-astra@high",
-    "gemini-4-neon@xhigh",
+    "gemini-4-neon@xhigh | claude-opus-5-5@max",
     "gemini-4-carbon@high",
 ]
 
 [ladders.review]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-4-hydrogen@medium",
-    "claude-sonnet-5-5@high",
+    "gpt-6.2-sol@medium | gemini-4-hydrogen@high | claude-opus-5-5@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high",
-    "gpt-6.2-sol@high | claude-opus-5-5@xhigh",
+    "gemini-4-neon@high | claude-opus-5-5@xhigh | gpt-6.3-astra@medium",
+    "gpt-6.2-sol@high | claude-sonnet-5-5@max",
 ]
 rung3 = [
     "gemini-4-neon@xhigh | gpt-6.3-astra@high | claude-fable-5-2@high",
+    "claude-opus-5-5@max",
 ]
 
 [ladders.design]
@@ -414,10 +413,10 @@ rung1 = [
     "claude-opus-5-5@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high",
-    "claude-opus-5-5@high | gpt-6.3-astra@medium",
+    "gemini-4-neon@high | claude-opus-5-5@xhigh | gpt-6.3-astra@medium",
+    "claude-fable-5-2@medium",
 ]
 rung3 = [
-    "gpt-6.3-astra@xhigh",
-    "claude-fable-5-2@xhigh | gemini-4-neon@xhigh",
+    "gpt-6.3-astra@xhigh | claude-fable-5-2@xhigh | gemini-4-neon@xhigh",
+    "claude-opus-5-5@max",
 ]

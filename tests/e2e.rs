@@ -122,12 +122,8 @@ fn driver_refresh_and_cross_host_handoffs() {
         w["driver"]["t3_thread_configure"]["modelSelection"],
         json!({"instanceId":"codex","model":"gpt-6.3-astra","options":{"reasoningEffort":"xhigh"}})
     );
-    assert!(
-        w["driver"]["decision"]
-            .as_str()
-            .unwrap()
-            .contains("independent design challenge")
-    );
+    assert!(w["driver"]["decision"].is_null());
+    assert!(w["progress"].is_object());
     let same = wake(json!({"host":"t3","current_model":"gpt-6.3-astra","current_effort":"high"}));
     assert_eq!(same["catalog_changed"], false);
     assert_eq!(same["driver"]["action"], "keep");
@@ -1040,4 +1036,175 @@ fn quota_exhausted_until_refresh_without_reset_blocks_route_and_clears_on_refres
         }),
     ));
     assert_eq!(allowed["route"]["model"], "google-ai-plan/gemini-4-neon");
+}
+
+#[test]
+fn reminders_surface_on_wake_until_done_and_are_editable() {
+    let s = Scenario::new();
+    let added = tool_json(&s.call(
+        "ltg_reminder",
+        json!({"action":"add","id":"survey","name":"技術サーベイ","prompt":"Survey new papers; log them.",
+            "every":"1d","kind":"read"}),
+    ));
+    assert_eq!(added["reminder"]["schedule"], json!({"every":"1d","utc_offset":"local"}));
+    assert_eq!(added["reminder"]["due"], true);
+    let weekly = tool_json(&s.call(
+        "ltg_reminder",
+        json!({"action":"add","name":"weekly review","prompt":"Review the roadmap.",
+            "times":["09:00"],"weekdays":["mon","thu"],"utc_offset":"+09:00"}),
+    ));
+    assert_eq!(weekly["reminder"]["id"], "r0001");
+    assert_eq!(weekly["reminder"]["due"], false);
+    assert!(weekly["reminder"]["next_due_local"].as_str().unwrap().ends_with("09:00 +09:00"));
+    assert_eq!(
+        s.call("ltg_reminder", json!({"action":"add","id":"survey","name":"x","prompt":"y","every":"1h"}))["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        s.call("ltg_reminder", json!({"action":"add","name":"x","prompt":"y","every":"1h","times":["09:00"]}))["result"]["isError"],
+        true
+    );
+
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})));
+    let due = wake["reminders_due"].as_array().unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0]["id"], "survey");
+    assert_eq!(due[0]["prompt"], "Survey new papers; log them.");
+    assert_eq!(due[0]["kind"], "read");
+    assert!(wake["driver"]["reminders"].as_str().unwrap().contains("action=done"));
+    let text = wake["wakeup_text"].as_str().unwrap();
+    assert!(text.contains("REMINDERS  survey 技術サーベイ (due since"), "{text}");
+    assert!(text.contains("REMINDERS_DUE 1"));
+
+    let done = tool_json(&s.call("ltg_reminder", json!({"action":"done","id":"survey","note":"a0001"})));
+    assert_eq!(done["reminder"]["due"], false);
+    assert_eq!(done["reminder"]["done_count"], 1);
+    assert_eq!(done["reminder"]["last_note"], "a0001");
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})));
+    assert!(wake.get("reminders_due").is_none());
+    assert!(wake["wakeup_text"].as_str().unwrap().contains("REMINDERS  none"));
+
+    // Editing the interval re-anchors on the last completion; snooze and next_due override it.
+    let updated = tool_json(&s.call(
+        "ltg_reminder",
+        json!({"action":"update","id":"survey","every":"12h","prompt":"Survey and report breakthroughs."}),
+    ));
+    assert_eq!(updated["reminder"]["schedule"]["every"], "12h");
+    assert_eq!(updated["reminder"]["prompt"], "Survey and report breakthroughs.");
+    assert_eq!(updated["reminder"]["due"], false);
+    let now_due = tool_json(&s.call("ltg_reminder", json!({"action":"update","id":"r0001","next_due_at":"now"})));
+    assert_eq!(now_due["reminder"]["due"], true);
+    assert_eq!(now_due["reminder"]["schedule"]["weekdays"], json!(["mon","thu"]));
+    let snoozed = tool_json(&s.call("ltg_reminder", json!({"action":"snooze","id":"r0001","until":"2h"})));
+    assert_eq!(snoozed["reminder"]["due"], false);
+    let off = tool_json(&s.call("ltg_reminder", json!({"action":"update","id":"survey","enabled":false,"next_due_at":"now"})));
+    assert_eq!(off["reminder"]["due"], false);
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})));
+    assert!(wake.get("reminders_due").is_none());
+
+    // Changing the interval before the first completion keeps the pending first due time.
+    let pending = tool_json(&s.call(
+        "ltg_reminder",
+        json!({"action":"add","id":"later","name":"later","prompt":"p","every":"12h","first_due_at":"6h"}),
+    ));
+    let first_due = pending["reminder"]["next_due_at"].clone();
+    let longer = tool_json(&s.call("ltg_reminder", json!({"action":"update","id":"later","every":"24h"})));
+    assert_eq!(longer["reminder"]["next_due_at"], first_due);
+    assert_eq!(longer["reminder"]["schedule"]["every"], "1d");
+    assert!(s.cli(&s.repo, &["reminder", "remove", "later"]));
+
+    // One-shot reminders finish after done.
+    let once = tool_json(&s.call(
+        "ltg_reminder",
+        json!({"action":"add","name":"check","prompt":"Check the soak.","at":"2020-01-01T00:00Z"}),
+    ));
+    assert_eq!(once["reminder"]["due"], true);
+    let fin = tool_json(&s.call("ltg_reminder", json!({"action":"done","id":"r0002"})));
+    assert!(fin["reminder"]["next_due_at"].is_null());
+
+    let status = tool_json(&s.call("ltg_status", json!({})));
+    assert_eq!(status["reminders"].as_array().unwrap().len(), 3);
+    assert!(status["text"].as_str().unwrap().contains("REMINDERS   "));
+
+    // CLI parity: add, list, remove.
+    assert!(s.cli(&s.repo, &[
+        "reminder", "add", "cli1", "--name", "monthly", "--prompt", "Audit costs.",
+        "--times", "10:00", "--monthdays", "1,15", "--utc-offset", "+09:00",
+    ]));
+    let out = Command::new(bin())
+        .args(["reminder", "list"])
+        .current_dir(&s.repo)
+        .env("LTG_HOME", &s.home)
+        .env("LTG_DISABLE_WEBHOOK", "1")
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(listing.contains("cli1 · monthly · day 1,15 10:00 (+09:00)"), "{listing}");
+    assert!(listing.contains("off survey"), "{listing}");
+    assert!(!s.cli(&s.repo, &["reminder", "add", "--name", "bad", "--prompt", "p", "--weekdays", "mon"]));
+    for id in ["cli1", "survey", "r0001", "r0002"] {
+        assert!(s.cli(&s.repo, &["reminder", "remove", id]), "{id}");
+    }
+    let list = tool_json(&s.call("ltg_reminder", json!({"action":"list"})));
+    assert!(list["reminders"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn frontier_cap_reality_probe_and_unreviewed_override_work() {
+    let s = Scenario::new();
+    s.check("['git','status','--short']");
+    let too_long = "x".repeat(3001);
+    assert!(
+        s.call("ltg_settle", json!({"action":"frontier","text":too_long}))
+            .to_string()
+            .contains("frontier_too_long")
+    );
+    let ok_frontier = tool_json(&s.call(
+        "ltg_settle",
+        json!({"action":"frontier","text":"NEXT ship minimal prototype"}),
+    ));
+    assert_eq!(ok_frontier["ok"], true);
+
+    // Configure an optional [reality] probe in ltg.toml, commit, and trust.
+    let toml_path = s.repo.join("ltg.toml");
+    let mut cfg = fs::read_to_string(&toml_path).unwrap();
+    cfg.push_str("\n[reality]\ncmd = [\"python\", \"-c\", \"print('real_score=0.42')\"]\ntimeout_s = 10\n");
+    fs::write(&toml_path, cfg).unwrap();
+    git(&s.repo, &["add", "ltg.toml"]);
+    git(&s.repo, &["commit", "-m", "add reality probe"]);
+    assert!(s.cli(&s.repo, &["trust"]));
+
+    let w = tool_json(&s.call("ltg_wake", json!({})));
+    assert_eq!(w["reality"], "real_score=0.42");
+    assert!(w["wakeup_text"].as_str().unwrap().contains("REALITY    real_score=0.42"));
+    assert!(w["wakeup_text"].as_str().unwrap().contains("PROGRESS   "));
+
+    // allow_unreviewed=true bypasses require_review deadlock cleanly.
+    let parent = tool_json(&s.call(
+        "ltg_dispatch",
+        json!({"kind":"edit","title":"unlock","objective":"test override","require_review":true}),
+    ));
+    let id = parent["attempt_id"].as_str().unwrap();
+    let wt = s._tmp.path().join("worker_override");
+    git(&s.repo, &["worktree", "add", "-b", "override_br", wt.to_str().unwrap()]);
+    tool_json(&s.call(
+        "ltg_settle",
+        json!({"action":"bind","attempt_id":id,"task_id":"t_ov","session_id":"s_ov","source_worktree":wt,"source_branch":"override_br"}),
+    ));
+    fs::write(wt.join("ok.txt"), "hello").unwrap();
+    git(&wt, &["add", "ok.txt"]);
+    git(&wt, &["commit", "-m", "worker change"]);
+    assert!(s.cli(&wt, &["close", id, "--status", "done", "--summary", "done"]));
+    assert!(
+        s.call("ltg_settle", json!({"action":"land","attempt_id":id}))
+            .to_string()
+            .contains("review_required")
+    );
+    let landed = tool_json(&s.call(
+        "ltg_settle",
+        json!({"action":"land","attempt_id":id,"allow_unreviewed":true}),
+    ));
+    assert_eq!(landed["verify_class"], "verified_self_test");
+    assert_eq!(landed["unreviewed_override"], true);
 }

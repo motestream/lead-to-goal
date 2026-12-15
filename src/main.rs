@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod orca;
 pub mod quota;
 pub mod redact;
+pub mod reminder;
 pub mod route;
 pub mod runner;
 pub mod trace;
@@ -47,6 +48,10 @@ const USAGE: &str = "usage: ltg <command>
   models check
   models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
   report --summary <text> [--kind bug|ux|routing] [--cwd <dir>]
+  reminder list [--cwd <dir>] [--json] [--no-prompt]
+  reminder add [<id>] --name <text> (--prompt <text> | --prompt-file <p>) (--every 12h | --times 09:00,21:00 [--weekdays mon,thu] [--monthdays 1,15] | --at <time>) [--utc-offset local|+09:00] [--kind <kind>] [--first-due now|6h|<time>] [--disable]
+  reminder update <id> [any add option] [--next-due now|6h|<time>] [--enable|--disable]
+  reminder done <id> [--note <text>] | reminder snooze <id> --until 6h|<time> | reminder remove <id>
   orca capabilities [--json]
   self-install [--from <path>]
   --version | --help";
@@ -391,6 +396,56 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     mcp::format_status_text(&cwd, days)
                 }
             }))
+        }
+        "reminder" => {
+            let o = Opts::parse(
+                rest,
+                &[
+                    "--cwd", "--id", "--name", "--prompt", "--prompt-file", "--kind", "--every", "--times",
+                    "--weekdays", "--monthdays", "--at", "--utc-offset", "--first-due", "--next-due", "--until", "--note",
+                ],
+                &["--json", "--enable", "--disable", "--no-prompt"],
+            )?;
+            if !o.rest.is_empty() || !(1..=2).contains(&o.positional.len()) {
+                return Err("usage: ltg reminder <list|add|update|remove|done|snooze> [id] [options]".into());
+            }
+            if o.has("--enable") && o.has("--disable") {
+                return Err("give at most one of --enable or --disable".into());
+            }
+            let action = o.positional[0].clone();
+            report((|| {
+                let mut map = serde_json::Map::new();
+                map.insert("cwd".into(), json!(cwd_of(&o)?));
+                map.insert("action".into(), json!(action));
+                if let Some(id) = o.positional.get(1).map(String::as_str).or(o.get("--id")) {
+                    map.insert("id".into(), json!(id));
+                }
+                for (flag, key) in [
+                    ("--name", "name"), ("--kind", "kind"), ("--every", "every"), ("--times", "times"),
+                    ("--weekdays", "weekdays"), ("--monthdays", "monthdays"), ("--at", "at"),
+                    ("--utc-offset", "utc_offset"), ("--first-due", "first_due_at"), ("--next-due", "next_due_at"),
+                    ("--until", "until"), ("--note", "note"),
+                ] {
+                    if let Some(value) = o.get(flag) {
+                        map.insert(key.into(), json!(value));
+                    }
+                }
+                if let Some(prompt) = optional_text_or_file(&o, "--prompt", "--prompt-file")? {
+                    map.insert("prompt".into(), json!(prompt));
+                }
+                if o.has("--enable") || o.has("--disable") {
+                    map.insert("enabled".into(), json!(o.has("--enable")));
+                }
+                if o.has("--no-prompt") {
+                    map.insert("include_prompt".into(), json!(false));
+                }
+                let result = mcp::handle_tool_call("ltg_reminder", &Value::Object(map))?;
+                if action == "list" && !o.has("--json") {
+                    Ok(reminder::format_list(&result))
+                } else {
+                    pretty(&result)
+                }
+            })())
         }
         "x" => runner::run_exec_cli(parse_exec(rest)?),
         "slice" => {

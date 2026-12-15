@@ -104,6 +104,7 @@ cargo build --release
 | `ltg_dispatch` | Select model/effort via `kind` + `stakes` + `attempt` + `need` + `exclude_vendors`, reserve an attempt, write `briefs/<id>.md` & ticket, and return ready-to-run host args (`delegate_task_args` on T3 / `orca_worker_start` on Orca) |
 | `ltg_settle` | `bind`, `adopt`, `land` (rebase -> contract diff check -> trusted reverify -> fast-forward merge), `abandon` (preserve in `refs/ltg/attic/<id>`), `park`, `card`, `frontier`, `wait_resolve`, `quota`, `report_issue` |
 | `ltg_status` | Summarize verification rate, overrides, worktrees, cards, and quotas |
+| `ltg_reminder` | List, add, update, remove, complete or snooze project reminders: prompts on an interval, local weekday/day-of-month/time slots, or a single time, listed by `ltg_wake` once due (replaces host scheduled tasks; see [operations](docs/operations.md#reminders-instead-of-scheduled-tasks)) |
 
 ## CLI Commands (Workers & Operators)
 
@@ -118,6 +119,8 @@ ltg slice <sha_prefix> [--lines A:B] [--grep RE]
                                             # Read excerpts from compressed output blobs
 ltg close <attempt_id> --status done|failed|waiting --summary "..."
 ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # Garbage-collect pending worktrees
+ltg reminder list|add|update|remove|done|snooze [id] [--every 12h | --times 09:00 [--weekdays mon] [--monthdays 1] | --at <time>] ...
+                                            # Manage reminders surfaced by ltg_wake once due
 ltg upgrade [--cwd <dir>] [--apply]
 ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
 ltg reconcile --host t3|orca [--driver-thread <id>]

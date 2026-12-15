@@ -43,7 +43,10 @@ Cost tier is governed by **which rung** a model sits in, not by sorting cheapest
    - `empty`: `remaining <= 3%` (hard stop)
    Stale readings enforce `reserve`/`empty` conservatively without disabling other fresh pools.
 3. **Specialty tags (`need`):** Optional closed-vocabulary soft preference (`cua`, `vision`, `science`, `security`, `video`) that promotes matching specialists inside the rung.
-4. **Sort key:** `(pool_band, need_miss, rung_group_index, uses_24h, peer_index, instance_index)`. Equal-priority peers (`a@eff | b@eff`) rotate cleanly via `uses_24h`.
+4. **Two-stage headroom balancing & sort key:**
+   - **Sort key:** `(pool_band, need_miss, effective_group_index, headroom_rank, uses_24h, peer_index, instance_index)`.
+   - **Within-group headroom balance (equal peers `a@eff | b@eff`):** Among `ok` candidates in the same group, `pace_headroom` (clamped to `[0.75, 2.50]`) is quantized into `0.15`-wide buckets (`headroom_rank = -floor(h / 0.15)`), so pools with materially more remaining pace headroom are selected first across all repositories. Within the same headroom bucket (or when quotas are unknown/equal), peers rotate cleanly via `uses_24h`.
+   - **`g0 -> g1` surplus soft-spill (non-critical workers only):** For worker dispatches (`role != "driver"`) with `stakes != "critical"`, if the best `ok` `need`-matched `g0` candidate is consuming ahead of pace (`h < 1.00`) while an `ok` `need`-matched `g1` candidate has substantial surplus (`h >= 1.00` and `h - g0.h >= 0.25`), that `g1` candidate is promoted to `effective_group_index = 0` so idle weekly pools absorb load before `g0` hits `tight`. `g2` (last-resort fallback), `critical` dispatches, and `driver` selection are never soft-spilled.
 
 ## 4. Main session and decision ownership
 
@@ -79,9 +82,26 @@ See the [December 2026 driver comparison](driver-benchmarks.md). Automatic effor
 
 ## 7. Model Catalog Recalibration Protocol
 
-When live capabilities report genuinely new or removed models, recalibrate `models.default.toml` deterministically rather than by intuition:
+When live capabilities report genuinely new or removed models, recalibrate `models.default.toml` deterministically from benchmark evidence without hard-coding a frozen benchmark list or creating winner-take-all vendor monopolies:
 
-1. **Multi-benchmark evidence (>= 15 credible independent suites + effort-matched sweeps):** Gather official pricing `price = [p_in, p_out, r_cache]`, `max_ctx`, `allowed_efforts`, and independent benchmarks across coding (`FrontierCode 2.0` by effort, `Terminal-Bench 4.1`, `FrontierSWE v2`, `CursorBench 4.1`, `Bug Hunt Bench`, `CWE-bench v2`), reasoning/science (`AA Intelligence Index`, `HLE-Diamond`, `Terminal-Bench-Science`, `FrontierMath v2`, `ARC-AGI`), visual/GUI (`OSWorld 2.1`, `MMMU-Pro`, `Chartography`), and extraction/honesty (`ParseBench-2`, `ExtractBench`, `AA-LCR`, `AA-Omniscience` hallucination rate). Never let a single one-sided/missing-cell benchmark overturn head-to-head evidence.
-2. **Effective cost:** `c_eff(effort) = (0.05 + 0.95 * r_cache) * p_in + rho(effort) * p_out` (`rho = 0.02` low/med, `0.06` high, `0.10` xhigh, `0.15` max+).
-3. **Pareto hygiene:** Within the same underlying vendor, do not place a strictly dominated higher-cost model ahead of a stronger cheaper model sharing the same quota pool. Use wildcard patterns in `[[ignored_models]]` (e.g., `opencode/*-free`) for excluded free/legacy tiers.
-4. **Verify** all seven worker kinds and the separate driver policy. Run `cargo test --quiet` and `cargo clippy --all-targets -- -D warnings`. Build and run the new binary's `self-install`, then check the deployed revision and inventories. Preserve local customizations.
+1. **Multi-benchmark evidence by capability dimension (never freeze benchmark names):** Gather official pricing `price = [p_in, p_out, r_cache]`, `max_ctx`, `allowed_efforts`, and the best currently available credible independent, effort-matched suites (>= 15 suites overall; retire saturated suites and adopt strong new ones as the ecosystem evolves). Evaluate each `kind` against its invariant capability dimensions rather than a single composite score:
+   - `read`: long-context extraction, structured parsing, faithfulness / low hallucination, and effective cost.
+   - `run`: command/tool execution reliability, environment handling, and low cost/latency.
+   - `edit`: real-repository coding, multi-step patching, and test-passing accuracy.
+   - `experiment`: scientific/quantitative reasoning, experimental environment execution, and reproducible measurement.
+   - `view`: image, chart, diagram, and GUI/screenshot comprehension.
+   - `review`: defect/security bug hunting, factual accuracy / low hallucination, and adversarial verification.
+   - `design`: deep reasoning, tradeoff analysis, long-horizon planning, and factual accuracy.
+   - `driver`: goal retention, automation, anomaly recovery, and judgment accuracy (paired with `tools/driver_replay.py` when revisiting the default).
+   Never let a single one-sided or missing-cell benchmark overturn head-to-head evidence.
+2. **Effective cost & effort compensation:** Compute `c_eff(effort) = (0.05 + 0.95 * r_cache) * p_in + rho(effort) * p_out` (`rho = 0.02` low/med, `0.06` high, `0.10` xhigh, `0.15` max+). Under flat-rate multi-vendor subscriptions, evaluate equivalence on `(model, effort)` pairs within the rung's cost tier: a vendor may use a higher effort step (or a lower effort of a higher-tier model when supported by matched evidence) to reach equivalence in a rung.
+3. **Equivalence band & group semantics (`g0` / `g1` / `g2`):**
+   - **`g0` (Primary):** Top `(model, effort)` peer group (`a@eff | b@eff`). Place cross-vendor candidates in the same `g0` peer group whenever they are **Pareto non-dominated** across the kind's primary capability dimensions (split wins across dimensions) or within a **near-tie band (~<= 5 pt head-to-head)**. Use a **singleton `g0`** only when one candidate clearly beats all cross-vendor rung peers by > 5 pt across the majority of primary dimensions without a material deficit on another primary dimension.
+   - **`g1` (Qualified Secondary):** Cross-vendor candidates with a real benchmark gap (~5–10 pt) that still satisfy the rung's quality bar; serves vendor-exclusion, `tight` spill, and non-critical `g0 -> g1` surplus soft-spill.
+   - **`g2` (Last-Resort Fallback):** Emergency fallback only (excluded from surplus soft-spill).
+   - **`review` anti-monopoly rule:** Because `review` always excludes one vendor via `exclude_vendors`, never place two vendors in `g0` with a third vendor stranded alone in `g1` (that leaves the third vendor mathematically unreachable at 0% under healthy quotas). Each `review` rung must either put all three active vendors as `g0` peers, or put a clearly dominant singleton in `g0` with the remaining two vendors as `g1` peers.
+   - **`driver` stability:** `[driver]` stays an ordered non-peer list to avoid session churn; active-pool balance is achieved through worker ladders and headroom balancing.
+4. **Portfolio & Pareto hygiene:**
+   - **Same-vendor Pareto hygiene:** Within the same underlying vendor and quota pool, do not place a strictly dominated higher-cost model ahead of a stronger cheaper model. Use wildcard patterns in `[[ignored_models]]` (e.g., `opencode/*-free`) for excluded free/legacy tiers.
+   - **Active-pool coverage (verified in `cargo test` for `models.default.toml`):** Every active weekly subscription pool must have healthy-quota `g0` reachability in core work ladders (`edit`/`review`/`design`/`experiment`, not confined only to `read`/`view`); dedicated high-tier pools (e.g., `claude-fable-weekly`) must appear in `g0` of at least two Rung 3 ladders; and every active vendor must be reachable in `review` under healthy quotas.
+5. **Verify** all seven worker kinds and the separate driver policy. Run `cargo test --quiet` and `cargo clippy --all-targets -- -D warnings`. Build and run the new binary's `self-install`, then check the deployed revision and inventories. Preserve local customizations.

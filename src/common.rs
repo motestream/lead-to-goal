@@ -116,7 +116,7 @@ pub fn utc_today_ymd() -> String {
 }
 
 /// Howard Hinnant's algorithm converting Unix epoch days to (year, month, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -156,7 +156,7 @@ pub fn valid_utc(s: &str) -> bool {
     parse_iso_to_epoch_secs(s).is_some_and(|t| epoch_secs_to_iso(t) == s)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -320,6 +320,8 @@ pub struct LtgConfig {
     #[serde(default)]
     pub opt_in_line_ratchet: bool,
     #[serde(default)]
+    pub reality: Option<CheckDef>,
+    #[serde(default)]
     pub checks: BTreeMap<String, CheckDef>,
 }
 
@@ -336,6 +338,7 @@ impl Default for LtgConfig {
             roll_prompt_tok: 140_000,
             roll_cum_in_tok: 2_500_000,
             opt_in_line_ratchet: false,
+            reality: None,
             checks: BTreeMap::new(),
         }
     }
@@ -411,15 +414,12 @@ pub fn render_agents_md() -> &'static str {
         "- Before exiting, run `ltg close <id> --status done|failed|waiting --summary \"<=10 lines: outcome, file:line, metrics, risks\"` (add `--review-by <UTC>` when waiting; follow review flags in your prompt).\n",
         "\n",
         "## Otherwise (Main Driver Thread)\n",
-        "- Start each turn with `ltg_wake(cwd, thread_id, current_model, current_effort, driver_mode)`; pass `orchestrator_capabilities` as `capabilities_json` on T3 startup or `refresh_capabilities=true` (Orca auto-collects). Follow returned driver/contract/open guidance; use `ltg_status` for same-turn checks.\n",
-        "- Pick the highest-leverage move toward `GOAL.md`. Own the final decision; challenge major plans, pivots, or contested choices with an independent `design` worker (excluding your vendor when available).\n",
+        "- Start each turn with `ltg_wake(cwd, thread_id, current_model, current_effort, driver_mode)`; pass `orchestrator_capabilities` as `capabilities_json` on T3 startup or `refresh_capabilities=true` (Orca auto-collects). Use `ltg_status` for same-turn checks.\n",
+        "- Choose the shortest, highest-leverage path toward `GOAL.md`. Own your methodology and decisions; use workers, experiments, or independent reviews when they genuinely advance or verify progress.\n",
         "- Reserve every delegation via `ltg_dispatch`, dispatch async (`delegate_task` on T3 / `orca_worker_start` on Orca), and wait reactively.\n",
-        "- Settle via `ltg_settle`: `bind` receipts immediately, `land` verified worktree edits, `adopt` non-code results with `evidence_ref`, or `abandon` stalled work. Lock resolved failures into tests first; use `cards` only for lessons code cannot enforce.\n",
-        "- Maintain `frontier` (NEXT, decisions, evidence, active owners, blockers). On `ROLL_NOW` after work drains, roll once via `t3_thread_send(threadId=self, mode=\"queue\", freshContext=true, message=\"ltg wake\")` on T3 or `roll_command` on Orca (respect pins).\n",
-        "- For autonomous goals, continue across milestones: at a T3 turn boundary with actionable work, ensure one continuation (`ltg wake`, `mode=\"queue\"`) after checking queue/callbacks; never loop on errors; on guarded T3 drivers use `ltg guard hold`/`resume` when intentionally yielding or resuming.\n",
-        "- Escalate to the user ONLY for (a) a two-artifact preference/goal ambiguity choice, (b) an unautomatable judgment, or (c) an irreversible external action or `RULES.md` change.\n",
-        "\n",
-        "Optional lenses when stuck (never mandatory): Split, Quotient, Substitute, Cold Lens (blind cross-vendor `design` via `exclude_vendors`).\n",
+        "- Settle via `ltg_settle`: `bind` receipts immediately, `land` verified worktree edits, `adopt` non-code results with `evidence_ref`, `abandon` stalled work, and record reusable lessons in `cards`.\n",
+        "- Keep `frontier` concise (<=3000 chars: NEXT, current best verified result, active owners, blockers). On `ROLL_NOW` after work drains, roll once via `t3_thread_send(threadId=self, mode=\"queue\", freshContext=true, message=\"ltg wake\")` on T3 or `roll_command` on Orca (respect pins).\n",
+        "- Continue autonomously while actionable work moves `GOAL.md` forward (ensure one `ltg wake` continuation with `mode=\"queue\"` on T3 after checking queue/callbacks; never loop on errors). If blocked on external resources, quotas, or a user decision, pause cleanly (`ltg guard hold`) and report instead of inventing busywork.\n",
     )
 }
 

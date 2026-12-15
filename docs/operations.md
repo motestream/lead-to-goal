@@ -50,6 +50,32 @@ Use the project root for driver calls. Include the current epoch and generation 
 - `land` rechecks the target, branch, source commit, protected diff and final detached tree. It always runs `fast` before an optional additional check. A changed tree, timeout, failure, empty diff or missing proof stops integration. Inspect `ltg_status(attempt_id=...)` for test exit, definition and tree hashes, unchanged frozen paths, reviewer and findings. Unchanged wrapper paths alone do not demonstrate evaluator quality. Use `adopt` with `evidence_ref` for closed non-code outcomes.
 - Set `confirmed_terminal=true` only after host confirmation. Unconfirmed source cleanup is deferred. Use `ltg wt gc` to preview and `ltg wt gc --apply --confirmed-terminal <id>` for a confirmed preserved candidate. Reconciliation can mark missing T3 worktrees removed when the host is terminal and Git and disk both show absence. It preserves paths and timestamps.
 
+## Reminders instead of scheduled tasks
+
+Use reminders for recurring project work such as a literature survey or a weekly roadmap review, instead of host scheduled tasks or cron jobs. A reminder holds a name, a prompt, an optional dispatch `kind` and one schedule. LTG never runs it. Each `ltg_wake` after its due time lists it in `REMINDERS`, adds `REMINDERS_DUE n` to the flags and returns `reminders_due` with the prompts. The driver then does or delegates the work and calls `ltg_reminder(action="done", id, note)`. A reminder stays due until it is marked done, snoozed, edited or disabled. Missed slots collapse into one notice. Nothing happens while no driver wakes, so a paused project does not accumulate work.
+
+Schedules take exactly one form:
+
+- `every`: an interval after the last completion, such as `30m`, `12h`, `1d`, `1w` or `1d12h`. A new interval reminder is due at once unless `first_due_at` is set.
+- `times`: local `HH:MM` slots. Add `weekdays` (`mon`..`sun`, full names or 月..日) and/or `monthdays` (1..31) to narrow the days; when both are given a day must match both, so `weekdays=["mon"]` with `monthdays=[1..7]` means the first Monday.
+- `at`: a single date-time. It finishes after `done`.
+
+Local times use `utc_offset`: `local` (the machine's current offset, the default) or a fixed `±HH:MM`. Date-times also accept a `Z` or `±HH:MM` suffix.
+
+Manage reminders from the driver with `ltg_reminder` (`list`, `add`, `update`, `remove`, `done`, `snooze`) or from a terminal:
+
+```powershell
+ltg reminder add survey --name "Frontier survey" --prompt "Follow docs/research/survey_procedure.md and log the results." --every 1d --kind read
+ltg reminder add review --name "Roadmap review" --prompt "Re-rank the roadmap." --times 09:00 --weekdays mon --utc-offset +09:00
+ltg reminder update survey --every 12h
+ltg reminder snooze survey --until 6h
+ltg reminder done survey --note a0042
+ltg reminder list
+ltg reminder remove review
+```
+
+`update` changes only the given fields. Changing one schedule part keeps the others; an empty value clears `weekdays` or `monthdays`. A new schedule is re-anchored on the last completion. `next_due_at` (on update) and `snooze` set the next due time directly. Prompts are data from the project and never rank above `RULES.md`. They are stored in the repository's state database, so they survive session rolls and host changes but are not committed to Git.
+
 ## Usage, inventories and diagnosis
 
 Use `ltg quota refresh desktop --monitor` once for the local Codex, Antigravity and Claude Code CLI profiles. Select `ltg quota use desktop` only in projects using those subscriptions. Different accounts require separate aliases. `ltg quota use local` returns to project-only readings. The last monitored alias is refreshed by each scheduled `ltg models check`. Only pool name, remaining percent and observation/reset timestamps are shared. For unsupported providers enter verified readings with `ltg quota set <pool> <percent> <UTC-reset>`, mark confirmed exhaustion without a reset timestamp via `ltg quota exhaust <pool>` (or `ltg_settle(action="quota", pool=..., status="exhausted")`), or keep them unknown. Missing readings are distinct from zero. Explicit model requests retain the critical-only reserve and empty-pool stop.

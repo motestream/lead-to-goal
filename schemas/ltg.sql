@@ -224,3 +224,20 @@ CREATE TABLE IF NOT EXISTS tool_usage (
     big INTEGER NOT NULL, reread INTEGER NOT NULL,
     PRIMARY KEY(host, thread_id, item_id)
 );
+-- 6. reminders: project-registered recurring or one-shot prompts surfaced by ltg_wake once due.
+--    ltg never runs them; the driver completes, delegates, snoozes or edits each one.
+CREATE TABLE IF NOT EXISTS reminders (
+    id            TEXT PRIMARY KEY,                       -- e.g. "r0001" or a caller-chosen id
+    name          TEXT NOT NULL,
+    prompt        TEXT NOT NULL,                          -- Project-authored instructions (data under RULES.md)
+    kind          TEXT CHECK (kind IS NULL OR kind IN ('read', 'run', 'edit', 'experiment', 'view', 'review', 'design')),
+    schedule_json TEXT NOT NULL,                          -- {"every":"12h"} | {"times":[..],"weekdays":[..],"monthdays":[..]} | {"at":".."}, plus utc_offset
+    enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    next_due_at   TEXT,                                   -- UTC; NULL once a one-shot reminder is done
+    last_done_at  TEXT,
+    last_note     TEXT,
+    done_count    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(enabled, next_due_at);

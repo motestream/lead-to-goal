@@ -207,9 +207,6 @@ fn setup(
     let path = layout.root.join(FILE);
     let mut g: Guard = if mode == "enable" {
         trusted(&layout, &root)?;
-        if path.try_exists()? {
-            return Err(error("already configured; use resume"));
-        }
         let project = project
             .filter(|s| valid(s))
             .ok_or_else(|| error("invalid project"))?;
@@ -322,6 +319,23 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
         "clientRequestId":format!("ltg-recover-{key}")}),
         send,
     ))
+}
+
+/// Read-only guard status hint for `ltg_wake` (returns `Some("held"|"owner_input")` when
+/// recovery is configured for this repo but currently paused).
+pub fn paused_state(layout: &RepoLayout) -> Option<&'static str> {
+    let g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE)).ok()?).ok()?;
+    if g.hold {
+        return Some("held");
+    }
+    let s = snapshot(&g).ok()?;
+    if s.project != g.project {
+        return Some("project_changed");
+    }
+    if s.human != g.human {
+        return Some("owner_input");
+    }
+    None
 }
 
 pub fn command(
