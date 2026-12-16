@@ -5,7 +5,7 @@ use crate::{
     common::{self, LtgError, LtgResult, RepoLayout, TrustState},
     doctor, git, win,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +18,13 @@ const GRACE: u64 = 120;
 const RETRY: u64 = 900;
 // How long a due scheduled wake may lag before the guard stops deferring to it.
 const SCHEDULE_SLACK: u64 = 600;
+// A running driver turn with no recorded progress for this long gets a check.
+const STALL: u64 = 3600;
+const CHECK_RETRY: u64 = 3600;
+const CHECK_MESSAGE: &str = "ltg check: this turn has recorded no progress for over an hour. \
+If you are waiting on a command, task or callback, check its real status now. If it has \
+finished, failed or will never report back, stop waiting and continue from your frontier. \
+If the wait is intentional and healthy, say so in one line and keep going.";
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Guard {
@@ -30,6 +37,8 @@ struct Guard {
     receipts: Vec<(String, u64)>,
     #[serde(default)]
     conflict_alert: Option<(String, u64)>,
+    #[serde(default)]
+    checks: Vec<(String, u64)>,
 }
 
 #[derive(Debug)]
@@ -41,6 +50,8 @@ struct Snapshot {
     end: Option<u64>,
     blocked: bool,
     wake_at: Option<u64>,
+    // The running turn and its last recorded progress, when nothing else explains a pause.
+    stall: Option<(String, u64)>,
 }
 
 fn error(msg: &str) -> LtgError {
@@ -80,11 +91,12 @@ fn observe(db: &Connection, thread: &str) -> LtgResult<Snapshot> {
          ON r.thread_id=t.thread_id WHERE t.thread_id=?1 ORDER BY r.ordinal DESC LIMIT 1",
         [thread], |row| Ok(Snapshot{
             project:row.get(0)?, run:row.get(1)?, status:row.get(2)?,
-            end:row.get(3)?, human:row.get(4)?, blocked:row.get(5)?, wake_at:None
+            end:row.get(3)?, human:row.get(4)?, blocked:row.get(5)?, wake_at:None, stall:None
         })
     )
     .and_then(|mut s| {
         s.wake_at = scheduled_wake(db, thread)?;
+        s.stall = running_turn(db, thread)?;
         Ok(s)
     })?)
 }
@@ -106,6 +118,35 @@ fn scheduled_wake(db: &Connection, thread: &str) -> rusqlite::Result<Option<u64>
         [thread],
         |r| r.get(0),
     )
+}
+
+// Progress is the newest item of the running turn, or the end of the previous run
+// for a turn that has not produced one yet. Queued input does not count. Pending
+// approvals, native subagents and parked threads are explained pauses.
+fn running_turn(db: &Connection, thread: &str) -> rusqlite::Result<Option<(String, u64)>> {
+    db.query_row(
+        "SELECT r.run_id, MAX(
+           COALESCE((SELECT MAX(unixepoch(i.updated_at)) FROM orchestration_v2_projection_turn_items i
+                     WHERE i.run_id=r.run_id), 0),
+           COALESCE((SELECT MAX(unixepoch(p.completed_at)) FROM orchestration_v2_projection_runs p
+                     WHERE p.thread_id=r.thread_id AND p.ordinal<r.ordinal), 0),
+           COALESCE(unixepoch(r.requested_at), 0))
+         FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t
+         ON t.thread_id=r.thread_id
+         WHERE r.thread_id=?1 AND r.status='running' AND r.completed_at IS NULL
+         AND t.deleted_at IS NULL AND t.archived_at IS NULL AND t.interaction_mode IS 'default'
+         AND json_extract(t.payload_json,'$.settledAt') IS NULL
+         AND json_extract(t.payload_json,'$.snoozedAt') IS NULL
+         AND json_extract(t.payload_json,'$.snoozedUntil') IS NULL
+         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+                         WHERE q.thread_id=r.thread_id AND q.resolved_at IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents a
+                         WHERE a.thread_id=r.thread_id AND a.completed_at IS NULL)
+         ORDER BY r.ordinal DESC LIMIT 1",
+        [thread],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
 }
 
 fn has_next(layout: &RepoLayout) -> LtgResult<bool> {
@@ -131,6 +172,9 @@ fn reason(g: &Guard, s: &Snapshot, next: bool, now: u64) -> &'static str {
     }
     if s.human != g.human {
         return "owner_input";
+    }
+    if s.stall.as_ref().is_some_and(|(_, at)| at.saturating_add(STALL) <= now) {
+        return "stalled";
     }
     if !matches!(s.status.as_str(), "completed" | "failed") {
         return "not_recoverable";
@@ -253,6 +297,7 @@ fn setup(
             hold: false,
             receipts: vec![],
             conflict_alert: None,
+            checks: vec![],
         }
     } else {
         serde_json::from_slice(&fs::read(path)?)?
@@ -292,6 +337,22 @@ fn signal(g: &mut Guard, run: &str, now: u64) -> bool {
     true
 }
 
+// At most two checks per stalled turn, an hour apart.
+fn check_signal(g: &mut Guard, run: &str, now: u64) -> bool {
+    let sent: Vec<_> = g.checks.iter().filter(|(id, _)| id == run).collect();
+    if sent.len() >= 2
+        || sent
+            .last()
+            .is_some_and(|(_, at)| now.saturating_sub(*at) < CHECK_RETRY)
+    {
+        return false;
+    }
+    g.checks
+        .retain(|(id, at)| id == run || now.saturating_sub(*at) < 86_400);
+    g.checks.push((run.to_owned(), now));
+    true
+}
+
 fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool)> {
     let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
     let mut g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE))?)?;
@@ -328,11 +389,19 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
     }
     drop(tx);
     let ready = state == "ready";
+    let stalled_run = (state == "stalled")
+        .then(|| snapshot.stall.as_ref().map(|(run, _)| run.clone()))
+        .flatten();
     let prior = g.conflict_alert.as_ref().filter(|(run, _)| run == &snapshot.run);
     let notify_conflict = diagnostic && prior.is_none();
     let report_conflict = diagnostic && (mode != "pending" ||
         prior.is_some_and(|(_, at)| now.saturating_sub(*at) < RETRY));
-    let send = mode == "scan" && (notify_conflict || (ready && signal(&mut g, &snapshot.run, now)));
+    let send = mode == "scan"
+        && (notify_conflict
+            || (ready && signal(&mut g, &snapshot.run, now))
+            || stalled_run
+                .as_ref()
+                .is_some_and(|run| check_signal(&mut g, run, now)));
     if send && diagnostic {
         g.conflict_alert = Some((snapshot.run.clone(), now));
     }
@@ -343,14 +412,35 @@ fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool
         && g.receipts
             .iter()
             .any(|(r, at)| r == &snapshot.run && *at <= now && now - at < RETRY);
+    let checks: Vec<_> = stalled_run
+        .as_ref()
+        .map(|run| g.checks.iter().filter(|(id, _)| id == run).collect())
+        .unwrap_or_default();
+    let check_pending = checks
+        .last()
+        .is_some_and(|(_, at)| *at <= now && now - at < RETRY);
     let key = common::sha256_hex(snapshot.run.as_bytes());
-    Ok((
-        json!({"repo":layout.repo_id, "thread":g.thread,"project":g.project,
+    let (action, request_id) = match &stalled_run {
+        Some(run) => (
+            "check",
+            format!(
+                "ltg-check-{}",
+                common::sha256_hex(format!("{run}:{}", checks.len()).as_bytes())
+            ),
+        ),
+        None => ("wake", format!("ltg-recover-{key}")),
+    };
+    let pending = pending || check_pending;
+    let mut row = json!({"repo":layout.repo_id, "thread":g.thread,"project":g.project,
         "run":snapshot.run,"status":snapshot.status,"state":state,"next":next,"wake_at":snapshot.wake_at,
         "provider_health":native,"alert":alert || report_conflict,"pending":pending,"signal":send,
-        "clientRequestId":format!("ltg-recover-{key}")}),
-        send,
-    ))
+        "action":action,"clientRequestId":request_id});
+    if let (Some(run), Some((_, at))) = (&stalled_run, &snapshot.stall) {
+        row["stalled_run"] = json!(run);
+        row["idle_minutes"] = json!(now.saturating_sub(*at) / 60);
+        row["message"] = json!(CHECK_MESSAGE);
+    }
+    Ok((row, send))
 }
 
 pub fn command(
@@ -411,12 +501,13 @@ mod tests {
     fn fixture() -> (Connection, Guard) {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at,interaction_mode,payload_json);
-        CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at,requested_at);
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,updated_at);
         CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,resolved_at);
         CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json);
         CREATE TABLE orchestration_v2_projection_subagents(thread_id,completed_at);
         INSERT INTO orchestration_v2_projection_threads VALUES('t','p',NULL,NULL,'default','{}');
-        INSERT INTO orchestration_v2_projection_runs VALUES('t','r',1,'completed','1970-01-01T00:16:40.000Z');").unwrap();
+        INSERT INTO orchestration_v2_projection_runs VALUES('t','r',1,'completed','1970-01-01T00:16:40.000Z','1970-01-01T00:10:00.000Z');").unwrap();
         (
             c,
             Guard {
@@ -427,6 +518,7 @@ mod tests {
                 hold: false,
                 receipts: vec![],
                 conflict_alert: None,
+                checks: vec![],
             },
         )
     }
@@ -465,7 +557,7 @@ mod tests {
     #[test]
     fn always_recheck_after_delivery() {
         for change in [
-            "INSERT INTO orchestration_v2_projection_runs VALUES('t','q',2,'queued',NULL)",
+            "INSERT INTO orchestration_v2_projection_runs VALUES('t','q',2,'queued',NULL,NULL)",
             "INSERT INTO orchestration_v2_projection_runtime_requests VALUES('t',NULL)",
             "INSERT INTO orchestration_v2_projection_subagents VALUES('t',NULL)",
             "UPDATE orchestration_v2_projection_threads SET archived_at=1",
@@ -505,6 +597,45 @@ mod tests {
         assert_eq!(reason(&g, &s, true, 3600 + SCHEDULE_SLACK), "ready");
         c.execute_batch("UPDATE scheduled_tasks SET enabled=0").unwrap();
         assert_eq!(reason(&g, &observe(&c, "t").unwrap(), true, 2000), "ready");
+    }
+
+    #[test]
+    fn silent_running_turn_is_stalled_unless_explained() {
+        let (c, mut g) = fixture();
+        // Queued input after the running turn must not reset its progress clock.
+        c.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES('t','s',2,'running',NULL,'1970-01-01T00:20:00.000Z');
+        INSERT INTO orchestration_v2_projection_runs VALUES('t','q',3,'queued',NULL,'1970-01-01T05:00:00.000Z');
+        INSERT INTO orchestration_v2_projection_turn_items VALUES('t','s','1970-01-01T00:30:00.000Z');
+        INSERT INTO orchestration_v2_projection_turn_items VALUES('t','q','1970-01-01T05:00:00.000Z');").unwrap();
+        let s = observe(&c, "t").unwrap();
+        assert_eq!(s.stall, Some(("s".into(), 1800)));
+        assert_eq!(reason(&g, &s, true, 1800 + STALL - 1), "not_recoverable");
+        assert_eq!(reason(&g, &s, false, 1800 + STALL), "stalled");
+        g.hold = true;
+        assert_eq!(reason(&g, &s, true, 1800 + STALL), "held");
+        g.hold = false;
+        for explained in [
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES('t',NULL)",
+            "INSERT INTO orchestration_v2_projection_subagents VALUES('t',NULL)",
+            "UPDATE orchestration_v2_projection_threads SET interaction_mode='plan'",
+            r#"UPDATE orchestration_v2_projection_threads SET payload_json='{"snoozedAt":1}'"#,
+        ] {
+            let (c, g) = fixture();
+            c.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES('t','s',2,'running',NULL,'1970-01-01T00:20:00.000Z')").unwrap();
+            c.execute_batch(explained).unwrap();
+            assert_ne!(reason(&g, &observe(&c, "t").unwrap(), true, 99_999), "stalled", "{explained}");
+        }
+    }
+
+    #[test]
+    fn at_most_two_checks_per_stalled_turn() {
+        let (_, mut g) = fixture();
+        assert!(check_signal(&mut g, "s", 10_000));
+        assert!(!check_signal(&mut g, "s", 10_000 + CHECK_RETRY - 1));
+        assert!(check_signal(&mut g, "s", 10_000 + CHECK_RETRY));
+        assert!(!check_signal(&mut g, "s", 99_000));
+        assert!(check_signal(&mut g, "s2", 99_000));
+        assert!(g.receipts.is_empty());
     }
 
     #[test]

@@ -26,7 +26,7 @@ UPDATE orchestration_v2_projection_threads SET provider_instance_id='opencode',a
 INSERT INTO orchestration_v2_projection_provider_threads VALUES('t','pt','opencode',
   '{"nativeThreadRef":{"nativeId":"ses_main"},"pendingBackgroundTasks":[{"taskId":"old","kind":"subagent"}]}');
 INSERT INTO orchestration_v2_projection_subagents VALUES('t',NULL,'provider_native','{"nativeTaskRef":{"nativeId":"old"}}');
-INSERT INTO orchestration_v2_projection_runs VALUES('t','three',3,'completed','2025-12-11T03:54:40Z');
+INSERT INTO orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at) VALUES('t','three',3,'completed','2025-12-11T03:54:40Z');
 """)
         oc = sqlite3.connect(native, isolation_level=None)
         try:
@@ -114,12 +114,13 @@ def exercise(binary, tmp):
             db.executescript("""
 CREATE TABLE projection_projects(project_id,workspace_root,archived_at,deleted_at);
 CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at,interaction_mode,payload_json);
-CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at,requested_at);
+CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,updated_at);
 CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,resolved_at);
 CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json);
 CREATE TABLE orchestration_v2_projection_subagents(thread_id,completed_at);
 INSERT INTO orchestration_v2_projection_threads VALUES('t','p',NULL,NULL,'default','{}');
-INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','2025-12-11T03:04:40.000Z');
+INSERT INTO orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at) VALUES('t','one',1,'completed','2025-12-11T03:04:40.000Z');
 """)
             db.execute("INSERT INTO projection_projects VALUES('p',?,NULL,NULL)", (str(repo),))
             check_native = native_cases(run, db, repo, native)
@@ -136,7 +137,7 @@ INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','202
             assert not run("guard", "scan")["notification_attempted"]
             assert [r["kind"] for r in requests] == ["driver_recovery"]
             assert run("guard", "pending")["drivers"][0]["run"] == "one"
-            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES('t','two',2,'queued',NULL)")
+            db.execute("INSERT INTO orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,completed_at) VALUES('t','two',2,'queued',NULL)")
             assert not run("guard", "pending")["drivers"]
             db.execute("UPDATE orchestration_v2_projection_runs SET status='failed',completed_at='2025-12-11T03:54:40Z'")
             run("guard", "hold")
@@ -147,6 +148,17 @@ INSERT INTO orchestration_v2_projection_runs VALUES('t','one',1,'completed','202
             assert run("guard", "alert")["deduplicated"]
             assert run("guard", "pending")["drivers"][0]["alert"]
             assert [r["kind"] for r in requests] == ["driver_recovery", "driver_recovery", "monitor_alert"]
+            # A running turn silent for over an hour asks the receiver to check, once.
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES('t','live',9,'running',NULL,'2025-12-11T04:00:00Z')")
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES('t','live','2025-12-11T04:05:00Z')")
+            assert run("guard", "scan")["notification_attempted"]
+            assert not run("guard", "scan")["notification_attempted"]
+            stalled = run("guard", "pending")["drivers"][0]
+            assert stalled["state"] == "stalled" and stalled["action"] == "check", stalled
+            assert stalled["stalled_run"] == "live" and stalled["message"].startswith("ltg check:")
+            assert stalled["clientRequestId"].startswith("ltg-check-")
+            assert requests[-1]["kind"] == "driver_recovery"
+            db.execute("DELETE FROM orchestration_v2_projection_runs WHERE run_id='live'")
             check_native()
             db.execute("DROP TABLE orchestration_v2_projection_threads")
             assert not run("guard", "pending")["drivers"]
