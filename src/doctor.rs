@@ -725,8 +725,82 @@ pub fn ack_doctor(ltg_home: &Path) -> LtgResult<DoctorAck> {
     Ok(ack)
 }
 
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let token = raw
+        .trim()
+        .strip_prefix("ltg")
+        .map(str::trim)
+        .unwrap_or_else(|| raw.trim());
+    let core = token.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn format_semver((major, minor, patch): (u64, u64, u64)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+fn probe_ltg_version(exe: &Path) -> Option<(u64, u64, u64)> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_semver(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn installed_version_record(bin_dir: &Path) -> Option<(u64, u64, u64)> {
+    let raw = fs::read_to_string(bin_dir.join("installed.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    parse_semver(val["version"].as_str()?)
+}
+
+fn check_install_version(
+    installed: Option<(u64, u64, u64)>,
+    candidate: Option<(u64, u64, u64)>,
+    from_exe: &Path,
+    force: bool,
+) -> LtgResult<()> {
+    if !force
+        && let (Some(cur), Some(new)) = (installed, candidate)
+        && new < cur
+    {
+        return Err(LtgError::new(
+            "downgrade_blocked",
+            format!(
+                "refusing to downgrade installed ltg {} to {} from {} (re-run from latest main, or pass --force)",
+                format_semver(cur),
+                format_semver(new),
+                from_exe.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Hot-swap `%LOCALAPPDATA%\ltg\bin\ltg.exe` without killing running MCP processes.
 pub fn self_install(ltg_home: &Path, from_exe: &Path) -> LtgResult<String> {
+    self_install_with_force(ltg_home, from_exe, false)
+}
+
+/// Hot-swap `%LOCALAPPDATA%\ltg\bin\ltg.exe` with downgrade protection unless `force` is true.
+pub fn self_install_with_force(ltg_home: &Path, from_exe: &Path, force: bool) -> LtgResult<String> {
     if !from_exe.is_file() {
         return Err(LtgError::new(
             "missing_binary",
@@ -736,6 +810,13 @@ pub fn self_install(ltg_home: &Path, from_exe: &Path) -> LtgResult<String> {
     let bin_dir = ltg_home.join("bin");
     fs::create_dir_all(&bin_dir)?;
     let dst = bin_dir.join("ltg.exe");
+    let installed_ver = if dst.is_file() {
+        probe_ltg_version(&dst).or_else(|| installed_version_record(&bin_dir))
+    } else {
+        None
+    };
+    let candidate_ver = probe_ltg_version(from_exe);
+    check_install_version(installed_ver, candidate_ver, from_exe, force)?;
     let staged = bin_dir.join(format!("ltg.exe.new.{}", std::process::id()));
     fs::copy(from_exe, &staged)?;
     let bytes = fs::metadata(&staged)?.len();
@@ -761,6 +842,13 @@ pub fn self_install(ltg_home: &Path, from_exe: &Path) -> LtgResult<String> {
             "install_rename_new",
             format!("failed to activate new ltg.exe (rolled back): {e}"),
         ));
+    }
+    if let Some(ver) = candidate_ver {
+        let rec = serde_json::json!({
+            "version": format_semver(ver),
+            "installed_at": utc_now_iso(),
+        });
+        let _ = atomic_write_bytes(&bin_dir.join("installed.json"), &serde_json::to_vec_pretty(&rec)?);
     }
     crate::catalog::sync_bundled(ltg_home)?;
     // Best-effort cleanup of previously retired binaries no longer held open.
@@ -903,6 +991,21 @@ mod tests {
         self_install(&home, &src2).unwrap();
         assert_eq!(fs::read(home.join("bin").join("ltg.exe")).unwrap(), b"binary-v2-longer");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn self_install_blocks_downgrade_unless_forced() {
+        assert_eq!(parse_semver("ltg 2.3.0\r\n"), Some((2, 3, 0)));
+        assert_eq!(parse_semver("2.2.3-rc1"), Some((2, 2, 3)));
+        assert_eq!(parse_semver("invalid"), None);
+
+        let src = Path::new("target/release/ltg.exe");
+        let err = check_install_version(Some((2, 3, 0)), Some((2, 2, 3)), src, false).unwrap_err();
+        assert_eq!(err.code, "downgrade_blocked");
+        assert!(check_install_version(Some((2, 3, 0)), Some((2, 2, 3)), src, true).is_ok());
+        assert!(check_install_version(Some((2, 3, 0)), Some((2, 3, 0)), src, false).is_ok());
+        assert!(check_install_version(Some((2, 2, 3)), Some((2, 3, 0)), src, false).is_ok());
+        assert!(check_install_version(None, Some((2, 2, 3)), src, false).is_ok());
     }
 
     #[test]

@@ -53,7 +53,7 @@ const USAGE: &str = "usage: ltg <command>
   reminder update <id> [any add option] [--next-due now|6h|<time>] [--enable|--disable]
   reminder done <id> [--note <text>] | reminder snooze <id> --until 6h|<time> | reminder remove <id>
   orca capabilities [--json]
-  self-install [--from <path>]
+  self-install [--from <path>] [--force]
   --version | --help";
 
 /// Flags and positionals of one subcommand; `rest` is everything after `--`.
@@ -631,12 +631,13 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             })())
         }
         "self-install" => {
-            let o = opts(rest, &["--from"], &[], 0)?;
+            let o = opts(rest, &["--from"], &["--force"], 0)?;
             let from = o
                 .get("--from")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"target\release\ltg.exe"));
-            report(common::ltg_home_dir().and_then(|home| doctor::self_install(&home, &from)))
+            let force = o.has("--force");
+            report(common::ltg_home_dir().and_then(|home| doctor::self_install_with_force(&home, &from, force)))
         }
         other => return Err(format!("unknown command {other}")),
     };
