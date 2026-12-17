@@ -710,8 +710,14 @@ fn has_non_disposable_ignored(worktree: &Path) -> LtgResult<Option<String>> {
         return Err(git_error("git_error", &out));
     }
     for entry in git_utf8(&out.stdout)?.split('\0').filter(|s| !s.is_empty()) {
-        let top = entry.trim_end_matches('/').split('/').next().unwrap_or("");
-        if !DISPOSABLE.iter().any(|d| d.eq_ignore_ascii_case(top)) {
+        // Only directory components count, so nested caches such as
+        // `pkg/__pycache__/` are disposable but a file named `target` is not.
+        let mut dirs = entry.split('/').collect::<Vec<_>>();
+        dirs.pop();
+        let disposable = dirs
+            .iter()
+            .any(|dir| DISPOSABLE.iter().any(|d| d.eq_ignore_ascii_case(dir)));
+        if !disposable {
             return Ok(Some(entry.to_owned()));
         }
     }
@@ -985,6 +991,31 @@ mod tests {
         commit(&source, "new.txt", "change");
         assert_eq!(land().unwrap_err().code, "missing_fast_check");
         assert_eq!(head_oid(&repo.root).unwrap(), main);
+    }
+
+    #[test]
+    fn reuses_integration_worktree_with_only_nested_disposable_caches() {
+        let repo = Repo::new();
+        fs::create_dir_all(repo.root.join("src/pkg")).unwrap();
+        fs::create_dir_all(repo.root.join("scripts")).unwrap();
+        commit(&repo.root, "src/pkg/mod.py", "pass");
+        commit(&repo.root, "scripts/run.py", "pass");
+        let oid = commit(&repo.root, ".gitignore", "__pycache__/\n*.env\ntarget\n");
+        let integrate = repo.temp.join("wt-integrate");
+        prepare_integration_worktree(&repo.root, &integrate, &oid).unwrap();
+        let cache = integrate.join("src").join("pkg").join("__pycache__");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("mod.pyc"), "cache").unwrap();
+        fs::create_dir_all(integrate.join("scripts").join("__pycache__")).unwrap();
+        fs::write(integrate.join("scripts/__pycache__/run.pyc"), "cache").unwrap();
+        prepare_integration_worktree(&repo.root, &integrate, &oid).unwrap();
+
+        for keep in ["src/secret.env", "src/target"] {
+            fs::write(integrate.join(keep), "keep").unwrap();
+            let error = prepare_integration_worktree(&repo.root, &integrate, &oid).unwrap_err();
+            assert_eq!(error.code, "integration_busy");
+            fs::remove_file(integrate.join(keep)).unwrap();
+        }
     }
 
     #[test]
