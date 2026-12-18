@@ -616,6 +616,58 @@ fn fast_cannot_be_replaced_and_approval_is_bound_to_exact_tree() {
 }
 
 #[test]
+fn approval_survives_path_disjoint_rebase_but_not_overlapping_one() {
+    let s = Scenario::new();
+    fs::write(s.repo.join("shared.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
+    git(&s.repo, &["add", "shared.txt"]);
+    git(&s.repo, &["commit", "-m", "seed shared"]);
+    s.check("['git','status']");
+    // Dispatch an edit, commit `edit` in its worktree, close it and approve its exact tree.
+    let reviewed = |n: usize, file: &str, edit: &dyn Fn(&Path)| -> String {
+        let parent = tool_json(&s.call("ltg_dispatch",json!({"kind":"edit","title":format!("gate {n}"),"objective":"test","require_review":true})));
+        let id = parent["attempt_id"].as_str().unwrap().to_owned();
+        let wt = s._tmp.path().join(format!("worker{n}"));
+        let branch = format!("candidate{n}");
+        git(&s.repo, &["worktree", "add", "-b", &branch, wt.to_str().unwrap()]);
+        tool_json(&s.call("ltg_settle",json!({"action":"bind","attempt_id":id,"task_id":format!("task{n}"),"session_id":format!("worker{n}"),"source_worktree":wt,"source_branch":branch})));
+        edit(&wt);
+        git(&wt, &["add", file]);
+        git(&wt, &["commit", "-m", "worker"]);
+        assert!(s.cli(&wt, &["close", &id, "--status", "done", "--summary", "done"]));
+        let rev = tool_json(&s.call(
+            "ltg_dispatch",
+            json!({"kind":"review","parent_attempt_id":id,"title":format!("gate {n}"),"objective":"review"}),
+        ));
+        assert!(s.cli(&s.repo, &["close", rev["attempt_id"].as_str().unwrap(), "--status", "done",
+            "--summary", "results", "--verdict", "approve", "--reviewed-hash", rev["review_hash"].as_str().unwrap()]));
+        id
+    };
+    let advance_main = |file: &str, body: &str| {
+        fs::write(s.repo.join(file), body).unwrap();
+        git(&s.repo, &["add", file]);
+        git(&s.repo, &["commit", "-m", "main moved"]);
+    };
+    let land = |id: &str| s.call("ltg_settle", json!({"action":"land","attempt_id":id}));
+
+    // Main advances on a different path after approval: the reviewed diff is unchanged by the rebase.
+    let disjoint = reviewed(1, "feature.txt", &|wt| fs::write(wt.join("feature.txt"), "ok").unwrap());
+    advance_main("other.txt", "main moved\n");
+    let landed = tool_json(&land(&disjoint));
+    assert_eq!(landed["rebased"], true);
+    assert_eq!(landed["verify_class"], "verified_independent");
+    assert!(landed["reviewer"].is_string());
+
+    // Main advances on the same path: a clean auto-merge still needs a fresh review.
+    let overlap = reviewed(2, "shared.txt", &|wt| {
+        fs::write(wt.join("shared.txt"), "A\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
+    });
+    advance_main("shared.txt", "a\nb\nc\nd\ne\nf\ng\nH\n");
+    let before = git(&s.repo, &["rev-parse", "HEAD"]);
+    assert!(land(&overlap).to_string().contains("review_required"));
+    assert_eq!(before, git(&s.repo, &["rev-parse", "HEAD"]));
+}
+
+#[test]
 fn standalone_review_binds_to_immutable_base_hash() {
     let s = Scenario::new();
     // Dirty untracked file on the main worktree must not prevent or skew the immutable base hash.

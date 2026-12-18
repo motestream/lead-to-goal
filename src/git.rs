@@ -2,6 +2,7 @@ use crate::common::{CheckDef, LtgError, LtgResult, RepoLayout, is_valid_id, sha2
 use crate::win;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -225,6 +226,23 @@ pub fn has_code_mutation(cwd: &Path, base_oid: &str) -> LtgResult<bool> {
 pub fn compute_commit_tree_hash(cwd: &Path, commit: &str) -> LtgResult<String> {
     let tree = run_git_ok(cwd, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
     Ok(blake3::hash(tree.as_bytes()).to_hex().to_string())
+}
+
+/// True when `target` and `candidate` changed no common path since their merge base,
+/// so a clean rebase of `candidate` onto `target` leaves the candidate's own diff unchanged.
+pub fn rebase_is_path_disjoint(cwd: &Path, target: &str, candidate: &str) -> LtgResult<bool> {
+    let base = run_git_ok(cwd, &["merge-base", "--end-of-options", target, candidate])?;
+    let changed = |tip: &str| -> LtgResult<HashSet<String>> {
+        let paths = checked_output(
+            cwd,
+            &["diff", "--name-only", "--no-relative", "--no-renames", "-z", "--end-of-options", &base, tip, "--"],
+        )?;
+        Ok(git_utf8(&paths)?
+            .split_terminator('\0')
+            .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+            .collect())
+    };
+    Ok(changed(target)?.is_disjoint(&changed(candidate)?))
 }
 
 pub fn compute_tree_hash(cwd: &Path) -> LtgResult<String> {

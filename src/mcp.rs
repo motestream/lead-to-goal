@@ -1770,19 +1770,23 @@ fn land(repo: &Repo, config: &LtgConfig, conn: &mut Connection, fence: EpochFenc
             return Err(invalid("commit the trusted ltg.toml on the target before landing"));
         }
         let hash=git::compute_tree_hash(wt)?;
+        let base=git::branch_oid(&repo.root,&branch)?;
+        // Reviews bind to the closed candidate tree. A rebase over main changes to other paths
+        // leaves that reviewed diff intact, so its approval still covers the integrated tree.
+        let candidate=git::compute_commit_tree_hash(&repo.root,&closed_oid)?;
+        let carried=(candidate!=hash && git::rebase_is_path_disjoint(&repo.root,&base,&closed_oid)?).then_some(candidate);
         let review:Option<(String,String)>=conn.query_row(
             "SELECT a.id,e.verdict FROM attempts a JOIN evidence e ON e.attempt_id=a.id
              WHERE a.kind='review' AND a.parent_attempt_id=?1 AND a.underlying_vendor<>?2
-             AND a.status='closed' AND COALESCE(json_extract(e.receipt_json,'$.mismatch'),0)=0 AND e.reviewed_hash=?3 AND e.verdict IS NOT NULL ORDER BY a.closed_at DESC,a.rowid DESC LIMIT 1",
-             params![attempt.id,attempt.underlying_vendor,hash],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+             AND a.status='closed' AND COALESCE(json_extract(e.receipt_json,'$.mismatch'),0)=0 AND (e.reviewed_hash=?3 OR e.reviewed_hash=?4) AND e.verdict IS NOT NULL ORDER BY a.closed_at DESC,a.rowid DESC LIMIT 1",
+             params![attempt.id,attempt.underlying_vendor,hash,carried],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match review {
             Some((rid,v)) if v=="approve"=>reviewer=Some(rid),
             Some(_)=>return Err(LtgError::new("review_blocked","resolve findings and get a new review")),
             None if require_review && allow_unreviewed => unreviewed_override = true,
-            None if require_review=>return Err(LtgError::new("review_required","obtain approval for this exact tree (or pass allow_unreviewed=true if independent reviewers are unavailable)")),
+            None if require_review=>return Err(LtgError::new("review_required","obtain approval for this exact tree; if main changed the same paths, rebase the candidate, close it again and request a new review (or pass allow_unreviewed=true if independent reviewers are unavailable)")),
             None=>()
         }
-        let base=git::branch_oid(&repo.root,&branch)?;
         let frozen=config.frozen_check_globs.iter().any(|g| !g.eq_ignore_ascii_case("ltg.toml")) && git::check_frozen_globs_untouched(wt,&attempt.base_oid,&config.frozen_check_globs)?;
         let run=|cid:&str,d:&common::CheckDef|->LtgResult<git::ReverifyOutcome>{
             let proof=runner::run_trusted_check_for_land(wt,&repo.layout,Some(&attempt.id),cid,d,&base,frozen)?;
