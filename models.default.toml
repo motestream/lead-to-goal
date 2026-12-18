@@ -45,6 +45,11 @@ model = "gemini-pro-orchestrator-argon"
 reason = "internal orchestrator alias"
 
 [[ignored_models]]
+provider_instance = "antigravity"
+model = "gemini-4-hydrogen"
+reason = "superseded by gemini-helium"
+
+[[ignored_models]]
 provider_instance = "codex"
 model = "gpt-6.1-sol"
 reason = "superseded by gpt-6.2-sol"
@@ -228,8 +233,9 @@ max_ctx = 1050000
 price = [8.00, 40.00, 0.05]
 tags = ["vision", "science", "security", "video"]
 
+# Owner decision 2026-12-19: Helium is a same-price strict successor of Hydrogen.
 [[models]]
-id = "gemini-4-hydrogen"
+id = "gemini-helium"
 provider_instance = "antigravity"
 underlying_vendor = "google"
 quota_pools = ["gemini-weekly"]
@@ -331,7 +337,7 @@ rung1 = [
     "gemini-3.5-flash-lite@low",
 ]
 rung2 = [
-    "gemini-4-hydrogen@medium | claude-opus-5-5@medium",
+    "gemini-helium@medium | claude-opus-5-5@medium",
     "gpt-6.1-terra@medium",
 ]
 rung3 = [
@@ -341,11 +347,11 @@ rung3 = [
 
 [ladders.run]
 rung1 = [
-    "gemini-4-hydrogen@medium | gpt-6.1-terra@medium | claude-sonnet-5-5@medium",
+    "gemini-helium@medium | gpt-6.1-terra@medium | claude-sonnet-5-5@medium",
     "claude-haiku-5-5@high",
 ]
 rung2 = [
-    "gemini-4-hydrogen@high | gpt-6.2-sol@medium | claude-sonnet-5-5@xhigh",
+    "gemini-helium@high | gpt-6.2-sol@medium | claude-sonnet-5-5@xhigh",
 ]
 rung3 = [
     "gemini-4-neon@high | gpt-6.3-astra@high | claude-sonnet-5-5@max",
@@ -354,7 +360,7 @@ rung3 = [
 
 [ladders.edit]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-4-hydrogen@high | claude-sonnet-5-5@xhigh",
+    "gpt-6.2-sol@medium | gemini-helium@high | claude-sonnet-5-5@xhigh",
 ]
 rung2 = [
     "gemini-4-neon@high | claude-sonnet-5-5@max | gpt-6.3-astra@medium",
@@ -369,7 +375,7 @@ rung3 = [
 rung1 = [
     "gpt-6.2-sol@medium | gemini-4-neon@medium",
     "claude-sonnet-5-5@xhigh",
-    "gemini-4-hydrogen@high",
+    "gemini-helium@high",
 ]
 rung2 = [
     "gemini-4-neon@high | gpt-6.2-sol@high | claude-opus-5-5@xhigh",
@@ -382,7 +388,7 @@ rung3 = [
 [ladders.view]
 rung1 = [
     "gpt-6.1-terra@medium",
-    "claude-sonnet-5-5@high | gemini-4-hydrogen@medium",
+    "claude-sonnet-5-5@high | gemini-helium@medium",
 ]
 rung2 = [
     "claude-opus-5-5@high | gemini-4-neon@high",
@@ -396,7 +402,7 @@ rung3 = [
 
 [ladders.review]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-4-hydrogen@high | claude-opus-5-5@medium",
+    "gpt-6.2-sol@medium | gemini-helium@high | claude-opus-5-5@medium",
 ]
 rung2 = [
     "gemini-4-neon@high | claude-opus-5-5@xhigh | gpt-6.3-astra@medium",

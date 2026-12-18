@@ -1174,7 +1174,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    const HELIUM: &str = "antigravity/gemini-helium";
+    const HELIUM: &str = "antigravity/gemini-lithium";
 
     // One trusted inventory that lists an uncataloged model. Catalog removals the
     // narrow fixture implies are acknowledged so only the new model remains.
@@ -1185,7 +1185,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         let conn = crate::db::open_state_db(&repo.join("state.db")).unwrap();
         let caps = json!({"providers":[{"providerInstanceId":"antigravity","canRunChildTask":true,
-            "models":[{"id":"gemini-4-neon"},{"id":"gemini-helium"}]}]});
+            "models":[{"id":"gemini-4-neon"},{"id":"gemini-lithium"}]}]});
         let host = crate::orca::HostKind::T3;
         crate::catalog::record(&conn, host, &crate::catalog::stamp(host, &models), &caps).unwrap();
         drop(conn);
@@ -1235,7 +1235,7 @@ mod tests {
         let rep = run_doctor(&home, true).unwrap();
         assert!(!rep.has_actionable && rep.new_models.is_empty() && rep.review_due.is_empty());
         assert_eq!(rep.deferred[0].model, HELIUM);
-        assert!(rep.text.contains("DEFERRED       antigravity/gemini-helium"));
+        assert!(rep.text.contains("DEFERRED       antigravity/gemini-lithium"));
         // The original detection issue is held too, before or after any acknowledgement.
         let held_rep = run_doctor(&home, false).unwrap();
         assert!(!held_rep.issues.iter().any(|i| i.id == issue));

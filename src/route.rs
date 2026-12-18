@@ -1407,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn within_rung_fitness_and_peer_rotation_fix_hydrogen_monopoly() {
+    fn within_rung_fitness_and_peer_rotation_fix_helium_monopoly() {
         let now = 1_800_000_000;
         // Even with empty/stale quotas, edit R1 uses the configured medium-effort worker.
         let d1 = select_route(DEFAULT_MODELS_TOML, &base_req("edit"), None, &[], &HashMap::new(), now).unwrap();
@@ -1416,7 +1416,7 @@ mod tests {
         assert_eq!(d1.effort_value, "medium");
         assert_eq!(d1.isolation, "worktree");
 
-        // Review R1 alternates peers gpt-6.2-sol and gemini-4-hydrogen via 24h usage count.
+        // Review R1 alternates peers gpt-6.2-sol and gemini-helium via 24h usage count.
         let mut rev = base_req("review");
         rev.exclude_vendors = vec!["anthropic".into()];
         let mut uses = HashMap::new();
@@ -1424,16 +1424,16 @@ mod tests {
         assert_eq!(r1.model, "gpt-6.2-sol");
         uses.insert("gpt-6.2-sol".to_string(), 1);
         let r2 = select_route(DEFAULT_MODELS_TOML, &rev, None, &[], &uses, now).unwrap();
-        assert_eq!(r2.model, "gemini-4-hydrogen");
+        assert_eq!(r2.model, "gemini-helium");
 
-        // Experiment R1 prefers gpt-6.2-sol directly over hydrogen.
+        // Experiment R1 prefers gpt-6.2-sol directly over helium.
         let exp = select_route(DEFAULT_MODELS_TOML, &base_req("experiment"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(exp.model, "gpt-6.2-sol");
 
-        // Run R1 uses shared isolation and reliable medium-effort fast tier (hydrogen/terra/sonnet at medium).
+        // Run R1 uses shared isolation and reliable medium-effort fast tier (helium/terra/sonnet at medium).
         let run = select_route(DEFAULT_MODELS_TOML, &base_req("run"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(run.isolation, "shared");
-        assert_eq!(run.model, "gemini-4-hydrogen");
+        assert_eq!(run.model, "gemini-helium");
         assert_eq!(run.effort_value, "medium");
     }
 
@@ -1520,7 +1520,7 @@ mod tests {
         let d_vis = select_route(DEFAULT_MODELS_TOML, &view_vis, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d_vis.model, "gemini-4-carbon");
 
-        // View R1 with need=cua picks claude-sonnet-5-5; need=video picks gemini-4-hydrogen.
+        // View R1 with need=cua picks claude-sonnet-5-5; need=video picks gemini-helium.
         let mut vis_cua = base_req("view");
         vis_cua.need = Some("cua".into());
         assert_eq!(
@@ -1535,7 +1535,7 @@ mod tests {
             select_route(DEFAULT_MODELS_TOML, &vis_vid, None, &quotas, &HashMap::new(), now)
                 .unwrap()
                 .model,
-            "gemini-4-hydrogen"
+            "gemini-helium"
         );
     }
 
@@ -1627,13 +1627,13 @@ mod tests {
         let caps = json!({
             "providers": [
                 {"providerInstanceId": "codex", "canRunChildTask": true, "models": [{"id": "gpt-6.1-terra"}]},
-                {"providerInstanceId": "antigravity", "canRunChildTask": true, "models": [{"id": "gemini-4-hydrogen"}]}
+                {"providerInstanceId": "antigravity", "canRunChildTask": true, "models": [{"id": "gemini-helium"}]}
             ]
         });
         let d = select_route(DEFAULT_MODELS_TOML, &base_req("read"), Some(&caps), &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d.rung, 2);
         assert!(!d.degraded);
-        assert!(matches!(d.model.as_str(), "gemini-4-hydrogen" | "gpt-6.1-terra"));
+        assert!(matches!(d.model.as_str(), "gemini-helium" | "gpt-6.1-terra"));
     }
 
     #[test]
@@ -1697,7 +1697,7 @@ mod tests {
                 {
                     "providerInstanceId": "antigravity", "canRunChildTask": true,
                     "models": [
-                        {"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-4-hydrogen"},
+                        {"id": "gemini-4-neon"}, {"id": "gemini-4-carbon"}, {"id": "gemini-4-hydrogen"}, {"id": "gemini-helium"},
                         {"id": "gemini-pro-orchestrator-neon"}, {"id": "gemini-pro-orchestrator"},
                         {"id": "gemini-pro-orchestrator-argon"}, {"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}
                     ]
@@ -2076,7 +2076,7 @@ mod tests {
         .unwrap();
         assert_eq!(d_keep.model, "gpt-6.2-sol");
 
-        // experiment R1 (routine) with anthropic excluded: g2 is gemini-4-hydrogen (g2 last-resort),
+        // experiment R1 (routine) with anthropic excluded: g2 is gemini-helium (g2 last-resort),
         // which must NOT be soft-promoted ahead of g0 even if codex is behind pace and gemini has surplus.
         let gemini_surplus = vec![
             make_quota("codex-weekly", 42.0, half_week, now),   // h = 0.84
