@@ -44,7 +44,8 @@ const USAGE: &str = "usage: ltg <command>
   quota set <pool> <rem_pct> <reset_iso> [--cwd <dir>]
   quota exhaust <pool> [--cwd <dir>]
   wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]
-  doctor [--since-ack] [--ack] [--json]
+  doctor [--since-ack] [--ack [--issue <id,...>]] [--json]
+  doctor defer <provider/model> --reason <text> [--until 3d|<time>] [--notes <text> | --notes-file <p>]
   models check
   models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
   report --summary <text> [--kind bug|ux|routing] [--cwd <dir>]
@@ -559,10 +560,43 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     .and_then(|cwd| wt_gc(&cwd, o.has("--apply"), o.get("--confirmed-terminal"))),
             )
         }
+        "doctor" if rest.first().is_some_and(|s| s == "defer") => {
+            let o = opts(&rest[1..], &["--until", "--reason", "--notes", "--notes-file"], &[], 1)?;
+            let reason = o.get("--reason").ok_or("doctor defer requires --reason")?;
+            let until = match o.get("--until") {
+                None => None,
+                Some(raw) => Some(
+                    reminder::parse_duration(raw)
+                        .map(|secs| common::unix_now_secs().saturating_add(secs))
+                        .or_else(|| reminder::parse_datetime(raw, reminder::Offset::Local))
+                        .ok_or_else(|| format!("invalid --until {raw}"))?,
+                ),
+            };
+            report((|| {
+                let notes = match (o.get("--notes"), o.get("--notes-file")) {
+                    (Some(_), Some(_)) => {
+                        return Err(LtgError::new("invalid_arguments", "give --notes or --notes-file, not both"));
+                    }
+                    (Some(text), None) => text.to_owned(),
+                    (None, Some(path)) => std::fs::read_to_string(path)?,
+                    (None, None) => String::new(),
+                };
+                let home = common::ltg_home_dir()?;
+                let review = doctor::defer_model(&home, &o.positional[0], until, reason, &notes)?;
+                pretty(&serde_json::to_value(review)?)
+            })())
+        }
         "doctor" => {
-            let o = opts(rest, &[], &["--since-ack", "--ack", "--json"], 0)?;
+            let o = opts(rest, &["--issue"], &["--since-ack", "--ack", "--json"], 0)?;
+            if o.get("--issue").is_some() && !o.has("--ack") {
+                return Err("--issue only narrows --ack".into());
+            }
             report((|| {
                 let home = common::ltg_home_dir()?;
+                if let Some(ids) = o.get("--issue") {
+                    let ids: Vec<String> = ids.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    return pretty(&serde_json::to_value(doctor::ack_issues(&home, &ids)?)?);
+                }
                 if o.has("--ack") {
                     let ack = doctor::ack_doctor(&home)?;
                     return pretty(&serde_json::to_value(ack)?);
@@ -600,6 +634,11 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "models" if rest == ["check"] => report(common::ltg_home_dir().and_then(|home| {
             let mut report = catalog::check(&home)?;
             report["quota"] = quota::monitor(&home)?;
+            // A failed review scan must not hide the inventory and quota results.
+            report["model_reviews_due"] = match doctor::notify_due_reviews(&home) {
+                Ok(models) => json!(models),
+                Err(e) => json!({"error": e.code}),
+            };
             pretty(&report)
         })),
         "models" if rest.first().is_some_and(|s| s == "refresh") => {

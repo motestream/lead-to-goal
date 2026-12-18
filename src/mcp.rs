@@ -866,15 +866,21 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
         if !new_models.is_empty() {
             let joined = new_models.join(", ");
             flags.push(format!("NEW_MODELS: {joined}"));
-            let _ = doctor::append_harness_issue(
-                &repo.home,
-                "model_catalog_changed",
-                "auto",
-                Some(&repo.id),
-                Some(&format!("new_models:{joined}")),
-                &format!("Uncataloged live models detected: {joined}"),
-                json!({"added": new_models}),
-            );
+            // A deferred model already has a scheduled review. Do not re-raise it daily.
+            let deferred = doctor::deferred_models(&repo.home);
+            let fresh: Vec<&String> = new_models.iter().filter(|m| !deferred.contains(*m)).collect();
+            if !fresh.is_empty() {
+                let joined = fresh.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
+                let _ = doctor::append_harness_issue(
+                    &repo.home,
+                    "model_catalog_changed",
+                    "auto",
+                    Some(&repo.id),
+                    Some(&format!("new_models:{joined}")),
+                    &format!("Uncataloged live models detected: {joined}"),
+                    json!({"added": fresh}),
+                );
+            }
         }
         if !removed_models.is_empty() {
             let joined = removed_models.join(", ");

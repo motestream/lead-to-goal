@@ -130,7 +130,8 @@ ltg guard status|scan|pending
 ltg quota refresh <alias> [--monitor]
 ltg quota use <alias|local>
 ltg quota set <pool> <rem_pct> <reset_iso>  # Update non-secret quota snapshot
-ltg doctor [--since-ack] [--ack] [--json]   # Inspect harness health & catalog drift
+ltg doctor [--since-ack] [--ack [--issue <id,...>]] [--json]   # Inspect harness health & catalog drift
+ltg doctor defer <provider/model> --reason <text> [--until 3d]  # Schedule a review of a thinly documented model
 ltg models check                           # Check T3 manifest & live Orca, notify on changes
 ltg models refresh --cwd <dir> --host t3   # Read live capabilities JSON from stdin
 ltg models refresh --cwd <dir> --host orca # Update Orca inventory without a driver turn

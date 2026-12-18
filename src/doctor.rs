@@ -1,5 +1,5 @@
 use crate::common::{
-    LtgError, LtgResult, parse_iso_to_epoch_secs, unix_now_secs, utc_now_iso,
+    LtgError, LtgResult, epoch_secs_to_iso, parse_iso_to_epoch_secs, unix_now_secs, utc_now_iso,
 };
 use crate::redact::redact_short_label;
 use crate::route::{detect_new_models, detect_removed_models, ensure_models_toml};
@@ -8,7 +8,7 @@ use crate::win::{atomic_write_bytes, random_hex};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +16,11 @@ use std::process::{Command, Stdio};
 
 const DEDUPE_WINDOW_SECS: u64 = 24 * 3600;
 const MAX_ISSUES_TAIL_BYTES: usize = 512 * 1024;
+// A deferred model review may wait at most two weeks per deferral.
+const DEFAULT_DEFER_SECS: u64 = 3 * 86_400;
+const MAX_DEFER_SECS: u64 = 14 * 86_400;
+const ESCALATE_DEFERRALS: u32 = 3;
+const ESCALATE_AGE_SECS: u64 = 14 * 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessIssue {
@@ -39,6 +44,25 @@ pub struct DoctorAck {
     pub known_new_models: Vec<String>,
     #[serde(default)]
     pub known_removed_models: Vec<String>,
+    /// Issues acknowledged one by one after `acked_at`.
+    #[serde(default)]
+    pub acked_issue_ids: Vec<String>,
+}
+
+/// An uncataloged model whose evaluation waits for public information.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelReview {
+    pub model: String,
+    pub first_seen: String,
+    pub deferred_at: String,
+    pub review_at: String,
+    pub deferrals: u32,
+    pub reason: String,
+    #[serde(default)]
+    pub notes: String,
+    /// Third deferral or two weeks since first seen: the owner should decide.
+    #[serde(default)]
+    pub escalate: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,7 +95,14 @@ pub struct DoctorReport {
     pub removed_models: Vec<String>,
     pub issues: Vec<HarnessIssue>,
     pub repos: Vec<RepoDoctorSummary>,
+    #[serde(default)]
+    pub deferred: Vec<ModelReview>,
+    #[serde(default)]
+    pub review_due: Vec<ModelReview>,
     pub text: String,
+    /// Every uncataloged live model, including deferred ones.
+    #[serde(skip)]
+    pub detected_new_models: Vec<String>,
 }
 
 fn issues_path(ltg_home: &Path) -> std::path::PathBuf {
@@ -80,6 +111,63 @@ fn issues_path(ltg_home: &Path) -> std::path::PathBuf {
 
 fn ack_path(ltg_home: &Path) -> std::path::PathBuf {
     ltg_home.join("logs").join("doctor_ack.json")
+}
+
+fn reviews_path(ltg_home: &Path) -> std::path::PathBuf {
+    ltg_home.join("logs").join("model_reviews.json")
+}
+
+fn load_reviews(ltg_home: &Path) -> BTreeMap<String, ModelReview> {
+    fs::read(reviews_path(ltg_home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn escalates(review: &ModelReview, now: u64) -> bool {
+    review.deferrals >= ESCALATE_DEFERRALS
+        || parse_iso_to_epoch_secs(&review.first_seen)
+            .is_some_and(|at| now.saturating_sub(at) >= ESCALATE_AGE_SECS)
+}
+
+/// Models whose review is scheduled for later. Their detection raises no new issue.
+pub fn deferred_models(ltg_home: &Path) -> BTreeSet<String> {
+    let now = unix_now_secs();
+    load_reviews(ltg_home)
+        .into_values()
+        .filter(|r| parse_iso_to_epoch_secs(&r.review_at).is_some_and(|at| at > now))
+        .map(|r| r.model)
+        .collect()
+}
+
+fn added_models(detail: &Value) -> Vec<String> {
+    let mut out: Vec<String> = detail["added"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Array(pair) => match pair.as_slice() {
+                [Value::String(p), Value::String(m)] => Some(format!("{p}/{m}")),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    out.extend(detail["model"].as_str().map(str::to_owned));
+    out
+}
+
+// A model issue leaves the actionable list while every model it names waits on a
+// scheduled review. Removals are never deferred.
+fn held(issue: &HarnessIssue, waiting: &BTreeSet<&str>) -> bool {
+    if !matches!(issue.kind.as_str(), "model_catalog_changed" | "model_review_due")
+        || issue.detail["removed"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    let models = added_models(&issue.detail);
+    !models.is_empty() && models.iter().all(|m| waiting.contains(m.as_str()))
 }
 
 fn panic_log_path(ltg_home: &Path) -> std::path::PathBuf {
@@ -552,7 +640,7 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
         if let Some(ref a) = ack {
             all_issues
                 .into_iter()
-                .filter(|i| i.ts.as_str() > a.acked_at.as_str())
+                .filter(|i| i.ts.as_str() > a.acked_at.as_str() && !a.acked_issue_ids.contains(&i.id))
                 .collect()
         } else {
             all_issues
@@ -599,13 +687,24 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     }
     repos.sort_by(|a, b| a.repo_name.cmp(&b.repo_name));
 
-    let acked_models: BTreeSet<&str> = if since_ack {
-        ack.as_ref()
-            .map(|a| a.known_new_models.iter().map(String::as_str).collect())
-            .unwrap_or_default()
-    } else {
-        BTreeSet::new()
-    };
+    // New models are never acknowledged away. They leave this list only when
+    // cataloged, ignored or deferred to a scheduled review.
+    let now = unix_now_secs();
+    let reviews = load_reviews(ltg_home);
+    let (mut deferred, mut review_due) = (Vec::new(), Vec::new());
+    for model in &new_models_set {
+        if let Some(review) = reviews.get(model) {
+            let mut review = review.clone();
+            review.escalate = escalates(&review, now);
+            if parse_iso_to_epoch_secs(&review.review_at).is_some_and(|at| at > now) {
+                deferred.push(review);
+            } else {
+                review_due.push(review);
+            }
+        }
+    }
+    let waiting: BTreeSet<&str> = deferred.iter().map(|r| r.model.as_str()).collect();
+    let issues: Vec<HarnessIssue> = issues.into_iter().filter(|i| !held(i, &waiting)).collect();
     let acked_removed: BTreeSet<&str> = if since_ack {
         ack.as_ref()
             .map(|a| a.known_removed_models.iter().map(String::as_str).collect())
@@ -613,9 +712,10 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     } else {
         BTreeSet::new()
     };
+    let detected_new_models: Vec<String> = new_models_set.iter().cloned().collect();
     let new_models: Vec<String> = new_models_set
         .into_iter()
-        .filter(|m| !acked_models.contains(m.as_str()))
+        .filter(|m| !waiting.contains(m.as_str()))
         .collect();
     let removed_models: Vec<String> = removed_models_set
         .into_iter()
@@ -625,7 +725,7 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     let has_actionable = is_actionable(
         issues.len(),
         new_panic_bytes,
-        new_models.len() + removed_models.len(),
+        new_models.len() + removed_models.len() + review_due.len(),
         &repos,
     );
 
@@ -643,6 +743,28 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     }
     if !removed_models.is_empty() {
         lines.push(format!("REMOVED_MODELS {}", removed_models.join(", ")));
+    }
+    let day = |iso: &str| iso.get(..10).unwrap_or(iso).to_string();
+    for r in &review_due {
+        lines.push(format!(
+            "REVIEW_DUE     {} · first seen {} · deferrals {}{} · {}",
+            r.model,
+            day(&r.first_seen),
+            r.deferrals,
+            if r.escalate { " · ESCALATE" } else { "" },
+            r.reason
+        ));
+    }
+    for r in &deferred {
+        lines.push(format!(
+            "DEFERRED       {} · first seen {} · review {} · deferrals {}{} · {}",
+            r.model,
+            day(&r.first_seen),
+            r.review_at,
+            r.deferrals,
+            if r.escalate { " · ESCALATE" } else { "" },
+            r.reason
+        ));
     }
     for r in &repos {
         let drift_str = if r.schema_drift.is_empty() {
@@ -692,7 +814,10 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
         removed_models,
         issues,
         repos,
+        deferred,
+        review_due,
         text: lines.join("\n"),
+        detected_new_models,
     })
 }
 
@@ -718,11 +843,128 @@ pub fn ack_doctor(ltg_home: &Path) -> LtgResult<DoctorAck> {
         panic_log_bytes: fs::metadata(panic_log_path(ltg_home))
             .map(|m| m.len())
             .unwrap_or(0),
-        known_new_models: report.new_models,
+        known_new_models: Vec::new(),
         known_removed_models: report.removed_models,
+        acked_issue_ids: Vec::new(),
     };
     atomic_write_bytes(&ack_path(ltg_home), &serde_json::to_vec_pretty(&ack)?)?;
     Ok(ack)
+}
+
+/// Acknowledge only the named issues, leaving everything else pending.
+pub fn ack_issues(ltg_home: &Path, ids: &[String]) -> LtgResult<DoctorAck> {
+    let mut ack = load_ack(ltg_home).unwrap_or_default();
+    let pending: BTreeSet<String> = read_all_issues(ltg_home)
+        .into_iter()
+        .filter(|i| i.ts.as_str() > ack.acked_at.as_str())
+        .map(|i| i.id)
+        .collect();
+    if ids.is_empty() {
+        return Err(LtgError::new("invalid_arguments", "name at least one issue id"));
+    }
+    if let Some(id) = ids.iter().find(|id| !pending.contains(*id)) {
+        return Err(LtgError::new(
+            "invalid_arguments",
+            format!("{id} is not an unacknowledged issue"),
+        ));
+    }
+    for id in ids {
+        if !ack.acked_issue_ids.contains(id) {
+            ack.acked_issue_ids.push(id.clone());
+        }
+    }
+    ack.acked_issue_ids.retain(|id| pending.contains(id));
+    atomic_write_bytes(&ack_path(ltg_home), &serde_json::to_vec_pretty(&ack)?)?;
+    Ok(ack)
+}
+
+/// Park an uncataloged live model until `review_at` when public evidence is too thin
+/// to evaluate it. Each deferral is bounded, counted and visible in `ltg doctor`.
+pub fn defer_model(
+    ltg_home: &Path,
+    model: &str,
+    review_at: Option<u64>,
+    reason: &str,
+    notes: &str,
+) -> LtgResult<ModelReview> {
+    let now = unix_now_secs();
+    let report = run_doctor(ltg_home, false)?;
+    if !report.detected_new_models.iter().any(|m| m == model) {
+        return Err(LtgError::new(
+            "invalid_arguments",
+            format!("{model} is not a detected uncataloged live model"),
+        ));
+    }
+    let review_at = review_at.unwrap_or(now + DEFAULT_DEFER_SECS);
+    if review_at <= now || review_at > now + MAX_DEFER_SECS {
+        return Err(LtgError::new(
+            "invalid_arguments",
+            "the next review must be in the future and at most 14 days away",
+        ));
+    }
+    let reason = redact_short_label(reason, 300);
+    if reason.is_empty() {
+        return Err(LtgError::new("invalid_arguments", "a deferral needs a reason"));
+    }
+    let mut reviews = load_reviews(ltg_home);
+    let previous = reviews.get(model);
+    let first_seen = previous.map(|r| r.first_seen.clone()).unwrap_or_else(|| {
+        read_all_issues(ltg_home)
+            .into_iter()
+            .filter(|i| added_models(&i.detail).iter().any(|m| m == model))
+            .map(|i| i.ts)
+            .min()
+            .unwrap_or_else(utc_now_iso)
+    });
+    let mut review = ModelReview {
+        model: model.to_owned(),
+        first_seen,
+        deferred_at: utc_now_iso(),
+        review_at: epoch_secs_to_iso(review_at),
+        deferrals: previous.map_or(0, |r| r.deferrals) + 1,
+        reason,
+        notes: redact_short_label(notes, 4000),
+        escalate: false,
+    };
+    review.escalate = escalates(&review, now);
+    // Forget reviews of models that left the inventory a month ago.
+    reviews.retain(|m, r| {
+        report.detected_new_models.contains(m)
+            || parse_iso_to_epoch_secs(&r.review_at).is_some_and(|at| now < at + 30 * 86_400)
+    });
+    reviews.insert(model.to_owned(), review.clone());
+    if let Some(parent) = reviews_path(ltg_home).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write_bytes(&reviews_path(ltg_home), &serde_json::to_vec_pretty(&reviews)?)?;
+    Ok(review)
+}
+
+/// Raise one notifying issue per due review cycle. Run from the periodic monitor.
+pub fn notify_due_reviews(ltg_home: &Path) -> LtgResult<Vec<String>> {
+    let mut raised = Vec::new();
+    for r in run_doctor(ltg_home, false)?.review_due {
+        let id = append_harness_issue(
+            ltg_home,
+            "model_review_due",
+            "cli",
+            None,
+            Some(&format!("model_review_due:{}:{}", r.model, r.review_at)),
+            &format!(
+                "Deferred model review due: {} (deferral {}, first seen {}){}",
+                r.model,
+                r.deferrals,
+                r.first_seen,
+                if r.escalate { ", escalate to owner" } else { "" }
+            ),
+            serde_json::json!({"model": r.model, "review_at": r.review_at,
+                "deferrals": r.deferrals, "escalate": r.escalate}),
+        )?;
+        if id.is_some() {
+            raised.push(r.model);
+        }
+    }
+    Ok(raised)
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -929,6 +1171,118 @@ mod tests {
         assert!(!rep2.has_actionable);
         assert!(rep2.issues.is_empty());
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    const HELIUM: &str = "antigravity/gemini-helium";
+
+    // One trusted inventory that lists an uncataloged model. Catalog removals the
+    // narrow fixture implies are acknowledged so only the new model remains.
+    fn home_with_new_model(tag: &str) -> std::path::PathBuf {
+        let home = tmp_home(tag);
+        let models = fs::read_to_string(ensure_models_toml(&home).unwrap()).unwrap();
+        let repo = home.join("repos").join("r1");
+        fs::create_dir_all(&repo).unwrap();
+        let conn = crate::db::open_state_db(&repo.join("state.db")).unwrap();
+        let caps = json!({"providers":[{"providerInstanceId":"antigravity","canRunChildTask":true,
+            "models":[{"id":"gemini-4-neon"},{"id":"gemini-helium"}]}]});
+        let host = crate::orca::HostKind::T3;
+        crate::catalog::record(&conn, host, &crate::catalog::stamp(host, &models), &caps).unwrap();
+        drop(conn);
+        let ack = DoctorAck {
+            acked_at: "2000-01-01T00:00:00Z".into(),
+            known_removed_models: run_doctor(&home, false).unwrap().removed_models,
+            ..Default::default()
+        };
+        atomic_write_bytes(&ack_path(&home), &serde_json::to_vec(&ack).unwrap()).unwrap();
+        home
+    }
+
+    fn set_review(home: &Path, review_at: u64, deferrals: u32) {
+        let mut reviews = load_reviews(home);
+        let r = reviews.get_mut(HELIUM).unwrap();
+        r.review_at = epoch_secs_to_iso(review_at);
+        r.deferrals = deferrals;
+        atomic_write_bytes(&reviews_path(home), &serde_json::to_vec(&reviews).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn undecided_models_survive_ack_until_deferred_and_return_when_due() {
+        let home = home_with_new_model("defer");
+        let issue = append_harness_issue(&home, "model_catalog_changed", "auto", Some("r1"),
+            Some("new_models:x"), "Uncataloged live models detected", json!({"added": [HELIUM]}))
+            .unwrap()
+            .unwrap();
+        let rep = run_doctor(&home, true).unwrap();
+        assert_eq!(rep.new_models, [HELIUM]);
+        assert!(rep.has_actionable && rep.removed_models.is_empty());
+
+        // A blanket acknowledgement no longer hides an undecided model.
+        ack_doctor(&home).unwrap();
+        let rep = run_doctor(&home, true).unwrap();
+        assert_eq!(rep.new_models, [HELIUM]);
+        assert!(rep.has_actionable && rep.issues.is_empty());
+
+        let now = unix_now_secs();
+        assert!(defer_model(&home, "antigravity/gemini-x", None, "thin", "").is_err());
+        assert!(defer_model(&home, HELIUM, Some(now + MAX_DEFER_SECS + 60), "thin", "").is_err());
+        assert!(defer_model(&home, HELIUM, Some(now - 1), "thin", "").is_err());
+        assert!(defer_model(&home, HELIUM, None, "  ", "").is_err());
+        let review = defer_model(&home, HELIUM, None, "no official pricing", "vendor page lacks it").unwrap();
+        assert_eq!((review.deferrals, review.escalate), (1, false));
+        assert!(review.first_seen <= utc_now_iso() && review.first_seen.as_str() >= "2026");
+        assert!(deferred_models(&home).contains(HELIUM));
+        let rep = run_doctor(&home, true).unwrap();
+        assert!(!rep.has_actionable && rep.new_models.is_empty() && rep.review_due.is_empty());
+        assert_eq!(rep.deferred[0].model, HELIUM);
+        assert!(rep.text.contains("DEFERRED       antigravity/gemini-helium"));
+        // The original detection issue is held too, before or after any acknowledgement.
+        let held_rep = run_doctor(&home, false).unwrap();
+        assert!(!held_rep.issues.iter().any(|i| i.id == issue));
+        assert!(notify_due_reviews(&home).unwrap().is_empty());
+
+        // Due: actionable again and announced once per review cycle. Acknowledgements
+        // have one-second resolution, so step past the blanket ack above.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        set_review(&home, now - 60, 1);
+        let rep = run_doctor(&home, true).unwrap();
+        assert!(rep.has_actionable && rep.deferred.is_empty());
+        assert_eq!(rep.new_models, [HELIUM]);
+        assert_eq!(rep.review_due[0].model, HELIUM);
+        assert_eq!(notify_due_reviews(&home).unwrap(), [HELIUM]);
+        assert!(notify_due_reviews(&home).unwrap().is_empty());
+        let due = run_doctor(&home, true).unwrap().issues;
+        assert_eq!((due.len(), due[0].kind.as_str()), (1, "model_review_due"));
+
+        // Deferring again holds the due notice and counts toward escalation.
+        let again = defer_model(&home, HELIUM, Some(now + 3600), "still no benchmarks", "").unwrap();
+        assert_eq!((again.deferrals, again.first_seen.clone()), (2, review.first_seen));
+        assert!(!run_doctor(&home, true).unwrap().has_actionable);
+        set_review(&home, now - 60, 3);
+        let rep = run_doctor(&home, true).unwrap();
+        assert!(rep.review_due[0].escalate && rep.text.contains("ESCALATE"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn issues_can_be_acknowledged_one_by_one() {
+        let home = tmp_home("ackid");
+        let add = |key: &str| {
+            append_harness_issue(&home, "bug", "agent", None, Some(key), key, json!({}))
+                .unwrap()
+                .unwrap()
+        };
+        let (a, b) = (add("first"), add("second"));
+        assert!(ack_issues(&home, &["iss-missing".into()]).is_err());
+        assert!(ack_issues(&home, &[]).is_err());
+        ack_issues(&home, std::slice::from_ref(&a)).unwrap();
+        ack_issues(&home, std::slice::from_ref(&a)).unwrap();
+        let rep = run_doctor(&home, true).unwrap();
+        assert_eq!(rep.issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), [b]);
+        assert_eq!(load_ack(&home).unwrap().acked_issue_ids, [a]);
+        ack_doctor(&home).unwrap();
+        assert!(!run_doctor(&home, true).unwrap().has_actionable);
+        assert!(load_ack(&home).unwrap().acked_issue_ids.is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 
