@@ -84,6 +84,8 @@ See the [December 2026 driver comparison](driver-benchmarks.md). Automatic effor
 
 When live capabilities report genuinely new or removed models, recalibrate `models.default.toml` deterministically from benchmark evidence without hard-coding a frozen benchmark list or creating winner-take-all vendor monopolies:
 
+**Who recalibrates.** A catalog change reroutes every project, so treat it as `critical`. The strongest available model does the evidence search, the evaluation and the ladder edits. The catalog has no composite score, so take a live model from the first (`g0`) group of `[ladders.design] rung3` in the deployed catalog. Prefer a vendor other than the one whose model is under evaluation, otherwise take the first listed. Run it at the highest effort the live host offers for that model, excluding persistent or background modes. An agent on any other model or effort, such as the maintenance receiver, may only compare the flagged models with the live list. It delegates everything else, passes the result on unchanged and leaves the issue open when no such model is available.
+
 1. **Multi-benchmark evidence by capability dimension (never freeze benchmark names):** Gather official pricing `price = [p_in, p_out, r_cache]`, `max_ctx`, `allowed_efforts`, and the best currently available credible independent, effort-matched suites (>= 15 suites overall; retire saturated suites and adopt strong new ones as the ecosystem evolves). Evaluate each `kind` against its invariant capability dimensions rather than a single composite score:
    - `read`: long-context extraction, structured parsing, faithfulness / low hallucination, and effective cost.
    - `run`: command/tool execution reliability, environment handling, and low cost/latency.
