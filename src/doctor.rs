@@ -2,7 +2,7 @@ use crate::common::{
     LtgError, LtgResult, epoch_secs_to_iso, parse_iso_to_epoch_secs, unix_now_secs, utc_now_iso,
 };
 use crate::redact::redact_short_label;
-use crate::route::{detect_new_models, detect_removed_models, ensure_models_toml};
+use crate::route::{cataloged_models, detect_new_models, detect_removed_models, ensure_models_toml};
 use crate::trace::percent_encode_sqlite_ro_uri;
 use crate::win::{atomic_write_bytes, random_hex};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -63,6 +63,9 @@ pub struct ModelReview {
     /// Third deferral or two weeks since first seen: the owner should decide.
     #[serde(default)]
     pub escalate: bool,
+    /// Already routed (for example by owner decision) and awaiting public evidence.
+    #[serde(default)]
+    pub cataloged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -691,8 +694,13 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     // cataloged, ignored or deferred to a scheduled review.
     let now = unix_now_secs();
     let reviews = load_reviews(ltg_home);
+    // Cataloged models placed without evidence keep their review until resolved.
+    let cataloged: BTreeSet<String> = cataloged_models(&models_toml).into_iter().collect();
     let (mut deferred, mut review_due) = (Vec::new(), Vec::new());
-    for model in &new_models_set {
+    let tracked = reviews
+        .keys()
+        .filter(|m| new_models_set.contains(*m) || (reviews[*m].cataloged && cataloged.contains(*m)));
+    for model in tracked {
         if let Some(review) = reviews.get(model) {
             let mut review = review.clone();
             review.escalate = escalates(&review, now);
@@ -747,8 +755,9 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     let day = |iso: &str| iso.get(..10).unwrap_or(iso).to_string();
     for r in &review_due {
         lines.push(format!(
-            "REVIEW_DUE     {} · first seen {} · deferrals {}{} · {}",
+            "REVIEW_DUE     {}{} · first seen {} · deferrals {}{} · {}",
             r.model,
+            if r.cataloged { " (cataloged)" } else { "" },
             day(&r.first_seen),
             r.deferrals,
             if r.escalate { " · ESCALATE" } else { "" },
@@ -757,8 +766,9 @@ pub fn run_doctor(ltg_home: &Path, since_ack: bool) -> LtgResult<DoctorReport> {
     }
     for r in &deferred {
         lines.push(format!(
-            "DEFERRED       {} · first seen {} · review {} · deferrals {}{} · {}",
+            "DEFERRED       {}{} · first seen {} · review {} · deferrals {}{} · {}",
             r.model,
+            if r.cataloged { " (cataloged)" } else { "" },
             day(&r.first_seen),
             r.review_at,
             r.deferrals,
@@ -878,8 +888,9 @@ pub fn ack_issues(ltg_home: &Path, ids: &[String]) -> LtgResult<DoctorAck> {
     Ok(ack)
 }
 
-/// Park an uncataloged live model until `review_at` when public evidence is too thin
-/// to evaluate it. Each deferral is bounded, counted and visible in `ltg doctor`.
+/// Park a model until `review_at` when public evidence is too thin to evaluate it:
+/// an uncataloged live model, or a cataloged one placed without evidence. Each
+/// deferral is bounded, counted and visible in `ltg doctor`.
 pub fn defer_model(
     ltg_home: &Path,
     model: &str,
@@ -889,10 +900,12 @@ pub fn defer_model(
 ) -> LtgResult<ModelReview> {
     let now = unix_now_secs();
     let report = run_doctor(ltg_home, false)?;
-    if !report.detected_new_models.iter().any(|m| m == model) {
+    let catalog = cataloged_models(&fs::read_to_string(ensure_models_toml(ltg_home)?)?);
+    let detected = report.detected_new_models.iter().any(|m| m == model);
+    if !detected && !catalog.iter().any(|m| m == model) {
         return Err(LtgError::new(
             "invalid_arguments",
-            format!("{model} is not a detected uncataloged live model"),
+            format!("{model} is neither a detected uncataloged live model nor cataloged"),
         ));
     }
     let review_at = review_at.unwrap_or(now + DEFAULT_DEFER_SECS);
@@ -925,17 +938,29 @@ pub fn defer_model(
         reason,
         notes: redact_short_label(notes, 4000),
         escalate: false,
+        cataloged: !detected,
     };
     review.escalate = escalates(&review, now);
     // Forget reviews of models that left the inventory a month ago.
     reviews.retain(|m, r| {
         report.detected_new_models.contains(m)
+            || (r.cataloged && catalog.contains(m))
             || parse_iso_to_epoch_secs(&r.review_at).is_some_and(|at| now < at + 30 * 86_400)
     });
     reviews.insert(model.to_owned(), review.clone());
     if let Some(parent) = reviews_path(ltg_home).parent() {
         fs::create_dir_all(parent)?;
     }
+    atomic_write_bytes(&reviews_path(ltg_home), &serde_json::to_vec_pretty(&reviews)?)?;
+    Ok(review)
+}
+
+/// Close a review once the model has been evaluated or the owner settled it.
+pub fn resolve_review(ltg_home: &Path, model: &str) -> LtgResult<ModelReview> {
+    let mut reviews = load_reviews(ltg_home);
+    let review = reviews.remove(model).ok_or_else(|| {
+        LtgError::new("invalid_arguments", format!("{model} has no open review"))
+    })?;
     atomic_write_bytes(&reviews_path(ltg_home), &serde_json::to_vec_pretty(&reviews)?)?;
     Ok(review)
 }
@@ -951,14 +976,15 @@ pub fn notify_due_reviews(ltg_home: &Path) -> LtgResult<Vec<String>> {
             None,
             Some(&format!("model_review_due:{}:{}", r.model, r.review_at)),
             &format!(
-                "Deferred model review due: {} (deferral {}, first seen {}){}",
+                "Deferred model review due: {}{} (deferral {}, first seen {}){}",
                 r.model,
+                if r.cataloged { ", cataloged without evidence" } else { "" },
                 r.deferrals,
                 r.first_seen,
                 if r.escalate { ", escalate to owner" } else { "" }
             ),
             serde_json::json!({"model": r.model, "review_at": r.review_at,
-                "deferrals": r.deferrals, "escalate": r.escalate}),
+                "deferrals": r.deferrals, "escalate": r.escalate, "cataloged": r.cataloged}),
         )?;
         if id.is_some() {
             raised.push(r.model);
@@ -1261,6 +1287,33 @@ mod tests {
         set_review(&home, now - 60, 3);
         let rep = run_doctor(&home, true).unwrap();
         assert!(rep.review_due[0].escalate && rep.text.contains("ESCALATE"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cataloged_models_wait_for_evidence_until_resolved() {
+        const NEON: &str = "antigravity/gemini-4-neon";
+        let home = home_with_new_model("evidence");
+        assert!(defer_model(&home, "codex/not-a-model", None, "thin", "").is_err());
+        let review = defer_model(&home, NEON, None, "placed by owner, no benchmarks", "").unwrap();
+        assert!(review.cataloged && review.deferrals == 1);
+        // The uncataloged fixture model stays actionable; only the cataloged one waits.
+        let rep = run_doctor(&home, true).unwrap();
+        assert_eq!(rep.deferred[0].model, NEON);
+        assert!(rep.text.contains("DEFERRED       antigravity/gemini-4-neon (cataloged)"));
+        assert_eq!(rep.new_models, [HELIUM]);
+
+        let mut reviews = load_reviews(&home);
+        reviews.get_mut(NEON).unwrap().review_at = epoch_secs_to_iso(unix_now_secs() - 60);
+        atomic_write_bytes(&reviews_path(&home), &serde_json::to_vec(&reviews).unwrap()).unwrap();
+        let rep = run_doctor(&home, true).unwrap();
+        assert!(rep.has_actionable && rep.review_due[0].cataloged);
+        assert_eq!(notify_due_reviews(&home).unwrap(), [NEON]);
+
+        assert_eq!(resolve_review(&home, NEON).unwrap().model, NEON);
+        assert!(resolve_review(&home, NEON).is_err());
+        let rep = run_doctor(&home, false).unwrap();
+        assert!(rep.review_due.is_empty() && rep.deferred.is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 

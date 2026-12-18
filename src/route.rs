@@ -724,6 +724,18 @@ pub fn detect_new_models(models_toml: &str, capabilities_json: &Value) -> Vec<(S
     novel
 }
 
+/// Every cataloged model as `provider_instance/id`.
+pub fn cataloged_models(models_toml: &str) -> Vec<String> {
+    toml::from_str::<ModelsCatalog>(models_toml)
+        .map(|c| {
+            c.models
+                .into_iter()
+                .map(|m| format!("{}/{}", m.provider_instance, m.id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Return sorted `(provider_instance, model)` pairs cataloged in `models` that are no longer
 /// present in live `capabilities_json` (skipping providers with `omittedModels > 0`).
 pub fn detect_removed_models(models_toml: &str, capabilities_json: &Value) -> Vec<(String, String)> {

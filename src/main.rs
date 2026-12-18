@@ -46,6 +46,7 @@ const USAGE: &str = "usage: ltg <command>
   wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]
   doctor [--since-ack] [--ack [--issue <id,...>]] [--json]
   doctor defer <provider/model> --reason <text> [--until 3d|<time>] [--notes <text> | --notes-file <p>]
+  doctor resolve <provider/model>
   models check
   models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
   report --summary <text> [--kind bug|ux|routing] [--cwd <dir>]
@@ -585,6 +586,12 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 let review = doctor::defer_model(&home, &o.positional[0], until, reason, &notes)?;
                 pretty(&serde_json::to_value(review)?)
             })())
+        }
+        "doctor" if rest.first().is_some_and(|s| s == "resolve") => {
+            let o = opts(&rest[1..], &[], &[], 1)?;
+            report(common::ltg_home_dir().and_then(|home| {
+                pretty(&serde_json::to_value(doctor::resolve_review(&home, &o.positional[0])?)?)
+            }))
         }
         "doctor" => {
             let o = opts(rest, &["--issue"], &["--since-ack", "--ack", "--json"], 0)?;
