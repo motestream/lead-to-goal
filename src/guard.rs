@@ -457,6 +457,12 @@ pub fn paused_state(layout: &RepoLayout) -> Option<&'static str> {
     None
 }
 
+pub fn driver_thread(layout: &RepoLayout) -> LtgResult<Option<String>> {
+    let path = layout.root.join(FILE);
+    if !path.try_exists()? { return Ok(None); }
+    Ok(Some(serde_json::from_slice::<Guard>(&fs::read(path)?)?.thread))
+}
+
 pub fn command(
     mode: &str,
     cwd: &Path,

@@ -1286,3 +1286,45 @@ fn frontier_cap_reality_probe_and_unreviewed_override_work() {
     assert_eq!(landed["verify_class"], "verified_self_test");
     assert_eq!(landed["unreviewed_override"], true);
 }
+
+#[test]
+fn strategy_bridge_and_native_wake_share_one_driver_and_reservation() {
+    let s = Scenario::new();
+    let home = fs::read_dir(s.home.join("repos")).unwrap().next().unwrap().unwrap().path();
+    fs::write(home.join("driver-guard.json"), json!({
+        "root":s.repo,"project":"test","thread":"main","human":"test","hold":false
+    }).to_string()).unwrap();
+    for _ in 0..2 {
+        assert!(s.cli(&s.repo, &["strategy", "bridge"]));
+    }
+    let other = tool_json(&s.call("ltg_wake", json!({"thread_id":"other"})));
+    assert_eq!(other["strategy"]["scope"], "other_thread");
+    assert!(!s.cli(&s.repo, &["strategy","check","--thread","other"]));
+    let main = tool_json(&s.call("ltg_wake",json!({"thread_id":"main","host":"t3",
+        "capabilities_json":{"providers":[{"providerInstanceId":"codex","models":["gpt-6.3-astra"]}]}})));
+    assert!(main["strategy"]["checks"].is_object());
+    assert!(main["reminders_due"].is_null());
+    let cli = |args:&[&str]| {
+        let out = Command::new(bin()).args(args).current_dir(&s.repo)
+            .env("LTG_HOME",&s.home).env("LTG_T3_STATE_DB",s.home.join("absent.sqlite"))
+            .env("LTG_DISABLE_WEBHOOK","1").output().unwrap();
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let result=cli(&["strategy","event","--thread","main","--kind","major","--ref","decision1"]);
+    let mut req=result["dispatch"][0].clone();
+    assert_eq!(req["override_effort"],"xhigh");
+    req["title"]=json!("Strategy");
+    let a=tool_json(&s.call("ltg_dispatch",req.clone()));
+    assert_eq!(a["route"]["model"],"gpt-6.3-astra");
+    assert_eq!(s.call("ltg_dispatch",req)["result"]["isError"],true);
+    assert!(cli(&["strategy","check","--thread","main"])["dispatch"].is_null());
+    let id=a["attempt_id"].as_str().unwrap();
+    assert!(s.cli(&s.repo,&["close",id,"--status","done","--summary","One finding"]));
+    cli(&["strategy","outcome","--thread","main","--ref",id,"--kind","useful,changed","--wait-seconds","17"]);
+    let status=tool_json(&s.call("ltg_status",json!({})));
+    assert_eq!(status["strategy"]["weekly"]["outcomes"]["changed"],1);
+    assert_eq!(status["strategy"]["weekly"]["reported_driver_wait_seconds"],17);
+    assert_eq!(status["strategy"]["bridge"],true);
+    assert_eq!(status["epoch"],main["epoch"]);
+}

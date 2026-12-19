@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "maintenance.rs"]
 mod maintenance;
+#[path = "strategy.rs"]
+pub mod strategy;
 pub use maintenance::{baseline, reconcile, upgrade};
 
 fn read_frame(input: &mut impl BufRead) -> io::Result<Option<(Vec<u8>, bool)>> {
@@ -130,7 +132,7 @@ fn tools_list_schema() -> Value {
     json!({"tools":[
         tool("ltg_init", "Initialize the project contract (GOAL.md, RULES.md, AGENTS.md, ltg.toml) and trust the repository.", &["goal","rules"], &[
             ("goal",string()),("rules",string()),("default_branch",string()),("commit_files",boolean()),("overwrite_goal",boolean())]),
-        tool("ltg_wake", "Load state, refresh models and route the next main turn. Follow driver.action at a safe boundary.", &[], &[
+        tool("ltg_wake", "Load state, refresh models and route the next main turn. Follow driver.action and strategy at a safe boundary.", &[], &[
             ("driver_mode",json!({"enum":["routine","standard","strategy"],"default":"standard","description":"Workload tier for the next main turn: routine = mechanical queue/receipt reconciliation, waiting, or reporting where deep reasoning is unnecessary; standard (default) = day-to-day coordination, delegation, evidence checks, and recovery; strategy = choosing milestones, changing direction, or settling hard tradeoffs where top-tier judgment quality sets the ceiling."})),
             ("contract_hash",string()),("current_model",string()),("current_effort",string()),("driver_pinned",boolean()),
             ("thread_id",string()),("mode",string()),("new_epoch",boolean()),("host",json!({"enum":["t3","orca"]})),("capabilities_json",json!({"type":["object","string"]}))]),
@@ -718,7 +720,7 @@ fn boundary_advice(config: &LtgConfig, session: &Value) -> Option<Value> {
     Some(json!({"roll_now":reason.is_some(),"roll_reason":reason,
         "prompt_tokens":snapshot.prompt_known.then_some(snapshot.driver_last_prompt_tok),
         "uncached_input_tokens":snapshot.driver_cum_uncached_in_tok,
-        "instruction":"Only for an already needed continuation after work drains. Check callbacks and queue first. Use freshContext=true for a roll. Do not wake just to measure context."}))
+        "instruction":"Only for an already needed continuation after work drains. Check callbacks and queue first. For a roll save facts, progress, owners and obstacle then a standalone NEXT line with assumption, action and reversal condition. Use freshContext=true. Do not wake just to measure context."}))
 }
 
 fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) -> LtgResult<Value> {
@@ -913,7 +915,7 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     if ingest.stale { flags.insert(0, "T3_INGEST_STALE".into()); }
     let waits: Vec<_> = db::list_open_waits(conn, 20)?.iter().map(|w| format!("{} {}", w.id, clip(&w.label, 70))).collect();
     let now = common::unix_now_secs();
-    let due = reminder::due(conn, now)?;
+    let due:Vec<_> = reminder::due(conn, now)?.into_iter().filter(|r| !strategy::bridge(r)).collect();
     let due_lines: Vec<_> = due.iter().map(|r| r.line(now)).collect();
     if !due.is_empty() {
         flags.push(format!("REMINDERS_DUE {}", due.len()));
@@ -924,7 +926,8 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     if frontier_chars > MAX_FRONTIER_CHARS {
         flags.push(format!("FRONTIER_OVERSIZED:{frontier_chars}/{MAX_FRONTIER_CHARS}"));
     }
-    if let Some(guard_state) = guard::paused_state(&repo.layout) {
+    let pause = guard::paused_state(&repo.layout);
+    if let Some(guard_state) = pause {
         flags.push(format!("GUARD_PAUSED:{guard_state}"));
     }
     let reality = run_reality_probe(&repo.root, config);
@@ -975,6 +978,20 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     } else {
         full
     };
+    let mut advisory = match guard::driver_thread(&repo.layout) {
+        Ok(Some(id)) if args["thread_id"] != id => json!({"scope":"other_thread"}),
+        Ok(_) => strategy::run(conn, ingest.driver_provider_thread_id.as_deref().unwrap_or_default(),
+            roll_now, pause.is_some() || stale || ingest.stale, None).unwrap_or_else(|e|json!({"error":e.code})),
+        Err(_) => json!({"error":"guard_unreadable"}),
+    };
+    if flags.iter().any(|f| f=="DAILY_BUDGET_WARNING") {advisory["budget_warning"]=json!(true);}
+    if drift {advisory["branch_drift"]=json!(true);}
+    let fresh=advisory["fresh"].is_string();
+    let frontier=if fresh {strategy::facts(frontier)}else{frontier};
+    let frontier_chars=frontier.as_str().map_or(0,|s|s.chars().count());
+    if advisory["dispatch"].is_array() || fresh || advisory["weekly"].is_object() {
+        flags.insert(0,"SEE_STRATEGY".into());
+    }
     let budget = 1800usize.saturating_sub(common::estimate_tokens(&prefix));
     let mut detail = 3;
     let dynamic = loop {
@@ -1068,10 +1085,14 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
         "t3_ingest_stale":ingest.stale,"t3_ingest":ingest,"open_worktrees":trees,
         "max_open_worktrees":config.max_open_worktrees,"new_models":new_models,"removed_models":removed_models,"wakeup_text":wakeup_text});
     out["usage"] = json!({"today_utc_cw_tok":health["today_utc_cw_tok"],"warning_threshold":config.daily_cw_tok_budget,"prompt_known":ingest.prompt_known});
+    out["strategy"]=advisory;
     out["driver"] = driver;
     out["driver"]["delegation"] = delegation_advice(&unfinished, config.max_open_worktrees.saturating_sub(trees));
     out["driver"]["resume"] = json!("Start with frontier, open and recent_outcomes. Use ltg_status(attempt_id) for missing evidence. Read specific host items only for unresolved gaps. Use status for same-turn checks.");
-    if !known {
+    if fresh {
+        out["driver"]["resume"]=out["strategy"]["fresh"].clone();
+    }
+    if !known && !fresh {
         out["recent_outcomes"] = json!(recent_outcomes(conn, &attempts)?);
     }
     if !due.is_empty() {
@@ -1265,6 +1286,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
     let mut artifacts = Vec::new();
     let result = db::with_immediate_tx(conn, |tx| {
         db::assert_fence(tx, fence)?;
+        strategy::validate(tx,lineage.as_deref(),kind,&route.model,&route.effort_value)?;
         let duplicate:Option<String>=tx.query_row("SELECT id FROM attempts WHERE status IN ('reserved','running') AND kind=?1 AND objective=?2 AND title=?3 AND scope_json=?4 LIMIT 1",
             params![kind,objective,title,json!(scope).to_string()],|r|r.get(0)).optional()?;
         if let Some(id) = duplicate {
@@ -2071,7 +2093,7 @@ fn status(repo: &Repo, config: &LtgConfig, conn: &Connection, args: &Value) -> L
         .iter()
         .map(|w| format!("{} {}", w.id, w.label))
         .collect();
-    let reminders = reminder::list(conn)?;
+    let reminders:Vec<_> = reminder::list(conn)?.into_iter().filter(|r| !strategy::bridge(r)).collect();
     let reminder_lines: Vec<_> = reminders.iter().map(|r| r.line(now)).collect();
     let text = format!(
         concat!(
@@ -2127,6 +2149,7 @@ fn status(repo: &Repo, config: &LtgConfig, conn: &Connection, args: &Value) -> L
     Ok(json!({"ok":true,"repo_id":repo.id,"epoch":fence.epoch,"generation":fence.generation,
         "open":page,"server_version":env!("CARGO_PKG_VERSION"),"last_wake":meta(conn,"last_wake")?,"window_days":days,"default_branch":branch,"head_oid":head,"drift_detected":drift,"frontier":frontier,
         "open_worktrees":open,"max_open_worktrees":config.max_open_worktrees,"parked_worktrees":parked,"pending_gc_worktrees":pending,
+        "strategy":strategy::summary(conn).unwrap_or_else(|e|json!({"error":e.code})),
         "metrics":metrics,"t3_ingest":ingest,"active_cards":active,"reopened_cards":reopened,"waits":waits,"stagnating_lineages":lineages,
         "quotas":quotas,"table_reads":table_reads,"text":text,
         "reminders":reminders.iter().map(|r| r.to_json(now, false)).collect::<Vec<_>>()}))

@@ -91,7 +91,7 @@ cargo build --release
 .\target\release\ltg.exe self-install --from .\target\release\ltg.exe
 ```
 
-`self-install` swaps the executable atomically with rollback on failure. Reconnect or roll active MCP sessions so they pick up the updated binary.
+`self-install` swaps the executable atomically with rollback on failure. Reconnect or roll active MCP sessions so they pick up the updated binary. For already running drivers, see [strategy checks and rolling upgrades](docs/strategy.md).
 
 ---
 
@@ -122,6 +122,7 @@ ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # 
 ltg reminder list|add|update|remove|done|snooze [id] [--every 12h | --times 09:00 [--weekdays mon] [--monthdays 1] | --at <time>] ...
                                             # Manage reminders surfaced by ltg_wake once due
 ltg upgrade [--cwd <dir>] [--apply]
+ltg strategy status [--cwd <dir>]          # Driver consultation cadence and costs
 ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
 ltg reconcile --host t3|orca [--driver-thread <id>]
 ltg guard enable --project <id> --thread <id> [--cwd <dir>]

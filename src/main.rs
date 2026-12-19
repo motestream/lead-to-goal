@@ -50,6 +50,8 @@ const USAGE: &str = "usage: ltg <command>
   models check
   models refresh --host t3|orca [--cwd <dir>]   (T3 reads capabilities JSON from stdin)
   report --summary <text> [--kind bug|ux|routing] [--cwd <dir>]
+  strategy check|status|bridge [--cwd <dir>] [--thread <driver>]
+  strategy event|outcome --kind <kind> --ref <id> --thread <driver> [--wait-seconds <n>] [--cwd <dir>]
   reminder list [--cwd <dir>] [--json] [--no-prompt]
   reminder add [<id>] --name <text> (--prompt <text> | --prompt-file <p>) (--every 12h | --times 09:00,21:00 [--weekdays mon,thu] [--monthdays 1,15] | --at <time>) [--utc-offset local|+09:00] [--kind <kind>] [--first-due now|6h|<time>] [--disable]
   reminder update <id> [any add option] [--next-due now|6h|<time>] [--enable|--disable]
@@ -397,6 +399,13 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 } else {
                     mcp::format_status_text(&cwd, days)
                 }
+            }))
+        }
+        "strategy" => {
+            let o = opts(rest, &["--cwd", "--kind", "--ref", "--thread", "--wait-seconds"], &[], 1)?;
+            report(cwd_of(&o).and_then(|cwd| {
+                pretty(&mcp::strategy::command(&cwd, &o.positional[0],
+                    o.get("--thread"), o.get("--kind"), o.get("--ref"), o.get("--wait-seconds"))?)
             }))
         }
         "reminder" => {

@@ -1,0 +1,22 @@
+# Strategy checks in ltg 2.4
+
+Every trusted project has an independent strategy clock. With a T3 guard only the enrolled main driver receives strategy work. A wake with a different thread id leaves that clock alone. The driver owns all decisions. There is no scheduler, automatic host launch, change to pinned models, or change to mandatory reviews.
+
+## Driver workflow
+
+- Inspect the structured `strategy` field on wake. Treat overdue waits, uncollected results, outstanding review findings, experiments missing records and landings since the frontier as leads. Check the actual receipt before acting. Budget and drift flags are advisory.
+- Before a roll, put verified facts, progress, active owners, safety obligations and blockers first in the frontier. Follow with a standalone `NEXT` heading, doubtful assumption, next action and reversal condition. Keep the combined handoff under 1,000 generated tokens. On a provider session change, choose a provisional priority from the evidence, then fetch the full frontier via `ltg_status` and reconcile before acting. A new epoch alone does not count. Pre-2.4 hosts and free-form frontiers can expose old plans early.
+- Use the returned `strategy.dispatch` fields in `ltg_dispatch` with the current epoch, generation, a localized title and scoped evidence. Keep the exact lineage. Launch asynchronously with the routed host settings, bind immediately and adopt closed reports with evidence. Use separate contexts for independent opinions. Skip unavailable routes. Never wait just to run a consultation. Checks during a roll defer new consultations.
+- Signal meaningful changes with `ltg strategy event --thread <driver-id> --kind <kind> --ref <stable-id>`. The CLI returns the updated advisory immediately. Reuse the same short id on retries. Use `result` or `direction` for new evidence, `major` for a broken premise or large commitment, `conflict` or `stuck` for a second opinion, `blocked` to start a 12-hour clock and `resolved` with its id to cancel that clock. Use `phase` or `pivot` for two independent plans, `reuse` for equivalent completed independent planning. A negative research outcome alone does not imply a repeated operational failure.
+- After each consultation, use `ltg strategy outcome --thread <driver-id> --ref <attempt-id> --kind useful,changed --wait-seconds 0`. Labels are useful, changed, unblocked, duplicate, waited or none. Only report actual time blocked on this worker. Rerunning replaces labels.
+- Inspect `ltg strategy status` or `ltg status --json`. At the first eligible wake after seven days, review impact, duplication, driver time and cost and record a decision with evidence. The target is 1–2% of weekly cw_tok. Missing reports are unrated. Worker elapsed time can overlap. Costs estimate the share using requests created and turns completed in the trailing week.
+
+## Cadence
+
+Astra high becomes eligible after six hours and 20 completed non-advisory tasks or a result/direction signal, or after 12 hours with activity. At most two regular reservations per rolling day. Major decisions use Astra xhigh, conflict or persistent stalls use Opus xhigh. Three gate failures in a shared nonempty lineage in 24 hours without intervening success also trigger a check. Replanning uses both at xhigh after 72 hours with meaningful new work, or at a phase boundary or pivot. It supersedes regular checks. Non-routine events can exceed the regular cap. There is no catch-up burst after idle time.
+
+Quota below 20%, projected early depletion, stale telemetry, cost pressure or repeated duplicate advice can halve routine cadence. Below 10% reserve the provider for critical decisions. Exhausted routes are skipped. A failed or expired request defers routine retries for six hours. Weekly limits are soft, per project. The underlying router retains its own pool and capability checks.
+
+## Rolling upgrade
+
+After self-install, run `ltg strategy bridge --cwd <root>` once per enrolled project still served by older MCP processes. This creates the idempotent project reminder `ltg-strategy-v1`. Only legacy drivers run `ltg strategy check --thread <driver-id>` and acknowledge it at ordinary wakes (minimum one minute after acknowledgement). It schedules no independent work. Native 2.4 wakes filter this exact bridge and use the same state. After all old clients have drained, the reminder may be removed with `ltg reminder remove ltg-strategy-v1`. No contract change or repin is required.
