@@ -1301,7 +1301,11 @@ fn strategy_bridge_and_native_wake_share_one_driver_and_reservation() {
     assert_eq!(other["strategy"]["scope"], "other_thread");
     assert!(!s.cli(&s.repo, &["strategy","check","--thread","other"]));
     let main = tool_json(&s.call("ltg_wake",json!({"thread_id":"main","host":"t3",
-        "capabilities_json":{"providers":[{"providerInstanceId":"codex","models":["gpt-6.3-astra"]}]}})));
+        "capabilities_json":{"providers":[
+            {"providerInstanceId":"antigravity","models":["gemini-4-carbon","gemini-4-neon"]},
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]}
+        ]}})));
     assert!(main["strategy"]["checks"].is_object());
     assert!(main["reminders_due"].is_null());
     let cli = |args:&[&str]| {
@@ -1313,15 +1317,26 @@ fn strategy_bridge_and_native_wake_share_one_driver_and_reservation() {
     };
     let result=cli(&["strategy","event","--thread","main","--kind","major","--ref","decision1"]);
     let mut req=result["dispatch"][0].clone();
-    assert_eq!(req["override_effort"],"xhigh");
+    assert_eq!(req["override_model"],"gemini-4-carbon");
+    assert_eq!(req["override_effort"],"high");
     req["title"]=json!("Strategy");
+    req["objective"]=json!("Evaluate track T1 before stopping");
     let a=tool_json(&s.call("ltg_dispatch",req.clone()));
-    assert_eq!(a["route"]["model"],"gpt-6.3-astra");
+    assert_eq!(a["route"]["model"],"gemini-4-carbon");
+    assert!(a["delegate_task_args"]["task"].as_str().unwrap().contains("Read-only pre-decision strategy review"));
     assert_eq!(s.call("ltg_dispatch",req)["result"]["isError"],true);
     assert!(cli(&["strategy","check","--thread","main"])["dispatch"].is_null());
     let id=a["attempt_id"].as_str().unwrap();
     assert!(s.cli(&s.repo,&["close",id,"--status","done","--summary","One finding"]));
     cli(&["strategy","outcome","--thread","main","--ref",id,"--kind","useful,changed","--wait-seconds","17"]);
+
+    let stuck=cli(&["strategy","event","--thread","main","--kind","stuck","--ref","stall1"]);
+    assert_eq!(stuck["dispatch"][0]["override_model"],"gpt-6.3-astra");
+    assert_eq!(stuck["dispatch"][0]["override_effort"],"xhigh");
+
+    let replan=cli(&["strategy","event","--thread","main","--kind","pivot","--ref","piv1"]);
+    assert_eq!(replan["dispatch"].as_array().unwrap().len(),3);
+
     let status=tool_json(&s.call("ltg_status",json!({})));
     assert_eq!(status["strategy"]["weekly"]["outcomes"]["changed"],1);
     assert_eq!(status["strategy"]["weekly"]["reported_driver_wait_seconds"],17);

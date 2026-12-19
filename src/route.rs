@@ -996,63 +996,102 @@ fn select(
     let excluded: HashSet<&str> = req.exclude_vendors.iter().map(String::as_str).collect();
 
     if let Some(ref ov_model) = req.override_model {
-        let spec = catalog
+        let matching: Vec<(usize, &ModelSpec)> = catalog
             .models
             .iter()
-            .find(|m| {
+            .filter(|m| {
                 (m.id == *ov_model || m.key() == *ov_model)
                     && req
                         .override_provider
                         .as_ref()
                         .is_none_or(|p| m.provider_instance == *p)
             })
-            .ok_or_else(|| {
-                LtgError::new("unknown_model", format!("unknown override model: {ov_model}"))
-            })?;
-        if excluded.contains(spec.underlying_vendor.as_str()) {
+            .enumerate()
+            .collect();
+        if matching.is_empty() {
             return Err(LtgError::new(
-                "blocked_no_independent_vendor",
-                "override model shares an excluded underlying_vendor",
+                "unknown_model",
+                format!("unknown override model: {ov_model}"),
             ));
         }
-        if let Some(ref avail) = available
-            && !avail
-                .available
-                .contains(&(spec.provider_instance.clone(), spec.id.clone()))
-        {
-            return Err(LtgError::new(
-                "model_unavailable",
-                format!(
-                    "override model {}:{} not in capabilities",
-                    spec.provider_instance, spec.id
-                ),
-            ));
+        let mut eligible_overrides: Vec<(PoolBand, usize, &ModelSpec, bool)> = Vec::new();
+        let mut best_err: Option<(u8, LtgError)> = None;
+        let mut record_err = |rank: u8, err: LtgError| {
+            if best_err.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best_err = Some((rank, err));
+            }
+        };
+        for (inst_idx, spec) in matching {
+            if excluded.contains(spec.underlying_vendor.as_str()) {
+                record_err(
+                    1,
+                    LtgError::new(
+                        "blocked_no_independent_vendor",
+                        "override model shares an excluded underlying_vendor",
+                    ),
+                );
+                continue;
+            }
+            if let Some(ref avail) = available
+                && !avail
+                    .available
+                    .contains(&(spec.provider_instance.clone(), spec.id.clone()))
+            {
+                record_err(
+                    2,
+                    LtgError::new(
+                        "model_unavailable",
+                        format!(
+                            "override model {}:{} not in capabilities",
+                            spec.provider_instance, spec.id
+                        ),
+                    ),
+                );
+                continue;
+            }
+            if req.est_ctx_tok > spec.max_ctx.saturating_mul(3) / 4
+                || spec.route_ctx_cap.is_some_and(|c| req.est_ctx_tok > c)
+                || available
+                    .as_ref()
+                    .is_some_and(|a| a.exceeds(spec, req.est_ctx_tok))
+            {
+                record_err(
+                    3,
+                    LtgError::new(
+                        "context_limit_exceeded",
+                        format!(
+                            "est_ctx_tok {} exceeds 75% of {} max_ctx {}",
+                            req.est_ctx_tok, spec.id, spec.max_ctx
+                        ),
+                    ),
+                );
+                continue;
+            }
+            let (band, _, stale) = evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
+            if band == PoolBand::Empty
+                || (band == PoolBand::Reserve && req.stakes != Stakes::Critical)
+            {
+                record_err(
+                    4,
+                    LtgError::new(
+                        "quota_exhausted",
+                        format!(
+                            "override model {}:{} pool is empty or reserved",
+                            spec.provider_instance, spec.id
+                        ),
+                    ),
+                );
+                continue;
+            }
+            eligible_overrides.push((band, inst_idx, spec, stale));
         }
-        if req.est_ctx_tok > spec.max_ctx.saturating_mul(3) / 4
-            || spec.route_ctx_cap.is_some_and(|c| req.est_ctx_tok > c)
-            || available
-                .as_ref()
-                .is_some_and(|a| a.exceeds(spec, req.est_ctx_tok))
-        {
-            return Err(LtgError::new(
-                "context_limit_exceeded",
-                format!(
-                    "est_ctx_tok {} exceeds 75% of {} max_ctx {}",
-                    req.est_ctx_tok, spec.id, spec.max_ctx
-                ),
-            ));
+        if eligible_overrides.is_empty() {
+            return Err(best_err
+                .map(|(_, e)| e)
+                .unwrap_or_else(|| LtgError::new("unknown_model", ov_model.clone())));
         }
-        let (band, _, stale) = evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
-        if band == PoolBand::Empty || (band == PoolBand::Reserve && req.stakes != Stakes::Critical)
-        {
-            return Err(LtgError::new(
-                "quota_exhausted",
-                format!(
-                    "override model {}:{} pool is empty or reserved",
-                    spec.provider_instance, spec.id
-                ),
-            ));
-        }
+        eligible_overrides.sort_by_key(|(band, idx, _, _)| (*band, *idx));
+        let (band, _, spec, stale) = eligible_overrides[0];
         let desired = req.override_effort.as_deref().unwrap_or("medium");
         let effective = effective_allowed_efforts(spec, available.as_ref());
         let (effort, capped) = resolve_explicit_effort(spec, desired, &effective)?;
@@ -1629,6 +1668,18 @@ mod tests {
         assert_eq!(d_spill.provider_instance, "opencode");
         assert_eq!(d_spill.model, "google-ai-plan/gemini-4-neon");
         assert_eq!(d_spill.underlying_vendor, "google");
+
+        // Logical model override (e.g. gemini-4-carbon) also spills to opencode mirror when gemini-weekly is empty.
+        let mut ov_spill = base_req("design");
+        ov_spill.stakes = Stakes::Critical;
+        ov_spill.stakes_reason = Some("ltg strategy regular".into());
+        ov_spill.override_model = Some("gemini-4-carbon".into());
+        ov_spill.override_effort = Some("high".into());
+        ov_spill.override_reason = Some("ltg strategy regular".into());
+        let d_ov_spill = select_route(DEFAULT_MODELS_TOML, &ov_spill, None, &spill_quotas, &HashMap::new(), now).unwrap();
+        assert_eq!(d_ov_spill.provider_instance, "opencode");
+        assert_eq!(d_ov_spill.model, "google-ai-plan/gemini-4-carbon");
+        assert_eq!(d_ov_spill.effort_value, "high");
     }
 
     #[test]

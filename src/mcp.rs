@@ -720,7 +720,7 @@ fn boundary_advice(config: &LtgConfig, session: &Value) -> Option<Value> {
     Some(json!({"roll_now":reason.is_some(),"roll_reason":reason,
         "prompt_tokens":snapshot.prompt_known.then_some(snapshot.driver_last_prompt_tok),
         "uncached_input_tokens":snapshot.driver_cum_uncached_in_tok,
-        "instruction":"Only for an already needed continuation after work drains. Check callbacks and queue first. For a roll save facts, progress, owners and obstacle then a standalone NEXT line with assumption, action and reversal condition. Use freshContext=true. Do not wake just to measure context."}))
+        "instruction":"Only for an already needed continuation after work drains. Check callbacks and queue first. For a roll save facts, progress, protected long-term designs (with revisit conditions), owners and obstacle then a standalone NEXT line with assumption, action and reversal condition. Use freshContext=true. Do not wake just to measure context."}))
 }
 
 fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) -> LtgResult<Value> {
@@ -1286,9 +1286,15 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
     let mut artifacts = Vec::new();
     let result = db::with_immediate_tx(conn, |tx| {
         db::assert_fence(tx, fence)?;
-        strategy::validate(tx,lineage.as_deref(),kind,&route.model,&route.effort_value)?;
+        let charter = strategy::validate(tx,lineage.as_deref(),kind,&route.model,&route.effort_value)?;
+        let effective_objective = match charter {
+            Some(c) if !objective.trim_start().starts_with(c) => format!(
+                "{c}\n\nFactual context from driver (verify primary files and raw data directly):\n{objective}"
+            ),
+            _ => objective.to_string(),
+        };
         let duplicate:Option<String>=tx.query_row("SELECT id FROM attempts WHERE status IN ('reserved','running') AND kind=?1 AND objective=?2 AND title=?3 AND scope_json=?4 LIMIT 1",
-            params![kind,objective,title,json!(scope).to_string()],|r|r.get(0)).optional()?;
+            params![kind,&effective_objective,title,json!(scope).to_string()],|r|r.get(0)).optional()?;
         if let Some(id) = duplicate {
             return Err(LtgError::new(
                 "launch_unresolved",
@@ -1334,7 +1340,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
             format!("\nCheck: ltg x --attempt {id} --check {cid}")
         });
         let task = format!(
-            "[ltg:{id}] {objective}{review_note}\nScope: {inline_scope}\nBase: {}{check}\nBrief: {}\nFinish: ltg close {id} --status done|failed|waiting --summary \"...\"",
+            "[ltg:{id}] {effective_objective}{review_note}\nScope: {inline_scope}\nBase: {}{check}\nBrief: {}\nFinish: ltg close {id} --status done|failed|waiting --summary \"...\"",
             short(&base_oid),
             brief_path.display()
         );
@@ -1382,7 +1388,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
                 branch_name: None,
                 worktree_path: None,
                 title: title.into(),
-                objective: objective.into(),
+                objective: effective_objective,
                 check_id: check_id.clone(),
                 scope_json: json!(scope).to_string(),
                 brief_path: Some(brief_path.to_string_lossy().into_owned()),
