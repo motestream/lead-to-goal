@@ -35,22 +35,23 @@ Thus `stakes = "critical"` on `attempt = 0` starts at **Rung 3's configured base
 Cost tier is governed by **which rung** a model sits in, not by sorting cheapest-first inside a rung:
 
 1. **Upward fallback:** Search `start_rung..=3` across all hard filters (live availability, `est_ctx_tok <= 0.75 * max_ctx`, `route_ctx_cap`, `exclude_vendors`, pool band). Only `routine` tasks may degrade downward if upward rungs are exhausted.
-2. **Per-pool health bands:** Evaluated independently per quota pool using its actual `window_days` (`7` or `30`):
-   - `ok`: `remaining > 10%` and pace headroom `h >= 0.75`
-   - `unknown` means missing, reset or older than six hours. Low readings remain restrictive until reset.
-   - `tight`: `remaining > 10%` and `h < 0.75` (spills over to an `ok` candidate)
-   - `reserve`: `3% < remaining <= 10%` (admits `critical` tasks only)
-   - `empty`: `remaining <= 3%` (hard stop)
+2. **Per-pool health bands:** Evaluated independently per configured weekly/monthly quota pool using its actual `window_days` (`7` or `30`; 5-hour short windows are ignored for routing) via percentage-point pace margin `margin = remaining_pct - remaining_time_pct`:
+   - `ok`: `remaining > 5%` and `margin > -5%`
+   - `unknown` means missing, reset or older than six hours. Low readings (`<= 5%`) remain restrictive until reset.
+   - `tight`: `remaining > 5%` and `margin <= -5%` (spills over to an `ok` candidate for `routine` workers; `high`/`critical` tasks and explicit `override_model` do **not** automatically evade `g0` or `need`-matched specialists)
+   - `reserve`: `3% < remaining <= 5%` (regardless of pace; blocks `routine`/`high` workers and admits `critical` workers)
+   - `empty`: `remaining <= 3%` or `exhausted_until_refresh` (hard stop for all workers, preserving the final buffer for the `driver`)
    Stale readings enforce `reserve`/`empty` conservatively without disabling other fresh pools.
 3. **Specialty tags (`need`):** Optional closed-vocabulary soft preference (`cua`, `vision`, `science`, `security`, `video`) that promotes matching specialists inside the rung.
-4. **Two-stage headroom balancing & sort key:**
-   - **Sort key:** `(pool_band, need_miss, effective_group_index, headroom_rank, uses_24h, peer_index, instance_index)`.
-   - **Within-group headroom balance (equal peers `a@eff | b@eff`):** Among `ok` candidates in the same group, `pace_headroom` (clamped to `[0.75, 2.50]`) is quantized into `0.15`-wide buckets (`headroom_rank = -floor(h / 0.15)`), so pools with materially more remaining pace headroom are selected first across all repositories. Within the same headroom bucket (or when quotas are unknown/equal), peers rotate cleanly via `uses_24h`.
-   - **`g0 -> g1` surplus soft-spill (non-critical workers only):** For worker dispatches (`role != "driver"`) with `stakes != "critical"`, if the best `ok` `need`-matched `g0` candidate is consuming ahead of pace (`h < 1.00`) while an `ok` `need`-matched `g1` candidate has substantial surplus (`h >= 1.00` and `h - g0.h >= 0.25`), that `g1` candidate is promoted to `effective_group_index = 0` so idle weekly pools absorb load before `g0` hits `tight`. `g2` (last-resort fallback), `critical` dispatches, and `driver` selection are never soft-spilled.
+4. **Two-stage pace-margin balancing & sort key:**
+   - **Sort key (`routine` workers):** `(pool_band, need_miss, effective_group_index, margin_rank, uses_24h, peer_index, instance_index)`.
+   - **Sort key (`high`/`critical` workers):** `(effective_band, need_miss, effective_group_index, pool_band, margin_rank, uses_24h, peer_index, instance_index)` where `effective_band` maps `tight -> ok`, so `high` and `critical` tasks stay on their primary `g0` / `need`-matched tier while still preferring healthier (`ok`) peers inside `g0`.
+   - **Within-group margin balance (equal peers `a@eff | b@eff`):** Among `ok`/`tight` candidates in the same group, `pace_margin` (clamped to `[-100%, +50%]`) is quantized into `2%`-wide buckets (`margin_rank = -floor(margin / 2.0)`), so pools with more pace margin are selected first across all repositories. Within the same 2% bucket (or when quotas are unknown/equal), peers rotate cleanly via `uses_24h`.
+   - **`g0 -> g1` surplus soft-spill (`routine` workers only):** For worker dispatches (`role != "driver"`) with `stakes == "routine"`, if the best `ok` `need`-matched `g0` candidate is consuming ahead of pace (`margin < 0%`) while an `ok` `need`-matched `g1` candidate has surplus (`margin >= 0%` and `margin - g0.margin >= 5%`), that `g1` candidate is promoted to `effective_group_index = 0` so idle weekly pools absorb load before `g0` hits `tight`. `g2` (last-resort fallback), `high`/`critical` dispatches, and `driver` selection are never soft-spilled.
 
 ## 4. Main session and decision ownership
 
-The optional top-level `[driver]` uses the same provider, quota, context and live effort checks as workers. It requires a confirmed live model ID, even on a partial list. Worker rotation cannot churn the driver. Omitting the section leaves the current driver in place.
+The optional top-level `[driver]` uses the same provider, context and live effort checks as workers, but never applies quota brakes (`tight`, `reserve`, or `empty`); worker-side braking preserves remaining quota for the driver. It requires a confirmed live model ID, even on a partial list. Worker rotation cannot churn the driver. Omitting the section leaves the current driver in place.
 
 | Wake input | Main work | First choice | Other pools in order |
 | --- | --- | --- | --- |

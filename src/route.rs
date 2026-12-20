@@ -10,12 +10,15 @@ use std::path::{Path, PathBuf};
 const STALE_QUOTA_SECS: u64 = 6 * 3600;
 const SECS_PER_DAY: f64 = 86_400.0;
 const EXPECTED_SCHEMA: u32 = 3;
-const HEADROOM_BUCKET_WIDTH: f64 = 0.15;
-const HEADROOM_BUCKET_MIN: f64 = 0.75;
-const HEADROOM_BUCKET_MAX: f64 = 2.50;
-const SURPLUS_G0_MAX_HEADROOM: f64 = 1.00;
-const SURPLUS_G1_MIN_HEADROOM: f64 = 1.00;
-const SURPLUS_MIN_HEADROOM_GAP: f64 = 0.25;
+const EMPTY_REMAINING_PCT: f64 = 3.0;
+const RESERVE_REMAINING_PCT: f64 = 5.0;
+const PACE_TIGHT_MARGIN_PCT: f64 = -5.0;
+const MARGIN_BUCKET_WIDTH_PCT: f64 = 2.0;
+const MARGIN_BUCKET_MIN_PCT: f64 = -100.0;
+const MARGIN_BUCKET_MAX_PCT: f64 = 50.0;
+const SURPLUS_G0_MAX_MARGIN_PCT: f64 = 0.0;
+const SURPLUS_G1_MIN_MARGIN_PCT: f64 = 0.0;
+const SURPLUS_MIN_MARGIN_GAP_PCT: f64 = 5.0;
 
 /// Exact supported task kinds: `(kind, role, default_isolation)`.
 /// Clean-break v3 taxonomy — no legacy aliases.
@@ -357,7 +360,9 @@ pub fn ensure_models_toml(ltg_home: &Path) -> LtgResult<PathBuf> {
     Ok(path)
 }
 
-pub fn pace_headroom(
+/// Percentage-point pace margin: `remaining_pct - remaining_time_pct`.
+/// Positive means ahead of budget (surplus); `<= -5.0` means >= 5% over pace.
+pub fn pace_margin(
     remaining_pct: f64,
     reset_epoch_secs: u64,
     now_epoch_secs: u64,
@@ -365,16 +370,16 @@ pub fn pace_headroom(
 ) -> f64 {
     let window_secs = (window_days.max(1) as f64) * SECS_PER_DAY;
     let rem_secs = reset_epoch_secs.saturating_sub(now_epoch_secs) as f64;
-    let f_rem = (rem_secs / window_secs).clamp(0.05, 1.0);
-    (remaining_pct.max(0.0) / 100.0) / f_rem
+    let rem_time_pct = (100.0 * rem_secs / window_secs).clamp(0.0, 100.0);
+    remaining_pct.clamp(0.0, 100.0) - rem_time_pct
 }
 
-fn headroom_priority_rank(band: PoolBand, headroom: f64) -> i32 {
-    if band != PoolBand::Ok || !headroom.is_finite() {
+fn margin_priority_rank(band: PoolBand, margin: f64) -> i32 {
+    if !matches!(band, PoolBand::Ok | PoolBand::Tight) || !margin.is_finite() {
         return 0;
     }
-    let clamped = headroom.clamp(HEADROOM_BUCKET_MIN, HEADROOM_BUCKET_MAX);
-    -(((clamped + 1e-9) / HEADROOM_BUCKET_WIDTH).floor() as i32)
+    let clamped = margin.clamp(MARGIN_BUCKET_MIN_PCT, MARGIN_BUCKET_MAX_PCT);
+    -(((clamped + 1e-9) / MARGIN_BUCKET_WIDTH_PCT).floor() as i32)
 }
 
 pub fn c_eff_for_effort(price: [f64; 3], effort: &str) -> f64 {
@@ -762,9 +767,9 @@ pub fn detect_removed_models(models_toml: &str, capabilities_json: &Value) -> Ve
     removed
 }
 
-/// Per-pool conservative health evaluation:
+/// Per-pool conservative health evaluation (weekly/monthly pools only; 5h windows ignored):
 /// - Within a window, `remaining_pct` only decreases, so a stale reading at <= 3% (`Empty`)
-///   or <= 10% (`Reserve`) is still enforced conservatively.
+///   or <= 5% (`Reserve`) is still enforced conservatively.
 /// - Missing, reset and stale healthy readings are unknown. Low readings stay restrictive until reset.
 fn evaluate_model_pools(
     catalog: &ModelsCatalog,
@@ -773,33 +778,21 @@ fn evaluate_model_pools(
     now_epoch_secs: u64,
 ) -> (PoolBand, f64, bool) {
     let mut worst_band = PoolBand::Ok;
-    let mut min_headroom = f64::INFINITY;
+    let mut min_margin = f64::INFINITY;
     let mut any_stale = false;
 
     if spec.quota_pools.is_empty() {
         return (PoolBand::Ok, f64::INFINITY, false);
     }
 
-    let mut pools = spec.quota_pools.clone();
-    for prefix in ["codex", "gemini", "claude"] {
-        let short = format!("{prefix}-5h");
-        if pools.contains(&format!("{prefix}-weekly"))
-            && quotas.iter().any(|q| {
-                q.pool == short
-                    && parse_iso_to_epoch_secs(&q.reset_at).is_some_and(|r| r > now_epoch_secs)
-            })
-        {
-            pools.push(short);
-        }
-    }
-    for pool_name in &pools {
+    for pool_name in &spec.quota_pools {
         let Some(q) = quotas.iter().find(|entry| &entry.pool == pool_name) else {
             any_stale = true;
             worst_band = worst_band.max(PoolBand::Unknown);
             continue;
         };
         if q.is_exhausted_until_refresh() {
-            min_headroom = min_headroom.min(0.0);
+            min_margin = min_margin.min(-100.0);
             worst_band = worst_band.max(PoolBand::Empty);
             continue;
         }
@@ -816,27 +809,26 @@ fn evaluate_model_pools(
         if reset_ts.is_some_and(|r| now_epoch_secs >= r) {
             worst_band = worst_band.max(PoolBand::Unknown);
             any_stale = true;
-            min_headroom = min_headroom.min(1.0);
+            min_margin = min_margin.min(0.0);
             continue;
         }
         if updated_stale || reset_ts.is_none() {
             any_stale = true;
         }
-        let h = match reset_ts {
-            Some(r) if pool_name.ends_with("-5h") => {
-                (q.remaining_pct / 100.0) / ((r - now_epoch_secs) as f64 / 18000.0).clamp(0.05, 1.0)
-            }
-            Some(r) => pace_headroom(q.remaining_pct, r, now_epoch_secs, window_days),
-            None => (q.remaining_pct.max(0.0) / 100.0).min(1.0),
+        let margin = match reset_ts {
+            Some(r) => pace_margin(q.remaining_pct, r, now_epoch_secs, window_days),
+            None => f64::NEG_INFINITY,
         };
-        min_headroom = min_headroom.min(h);
-        let band = if q.remaining_pct <= 3.0 {
+        if margin.is_finite() {
+            min_margin = min_margin.min(margin);
+        }
+        let band = if q.remaining_pct <= EMPTY_REMAINING_PCT {
             PoolBand::Empty
-        } else if q.remaining_pct <= 10.0 {
+        } else if q.remaining_pct <= RESERVE_REMAINING_PCT {
             PoolBand::Reserve
         } else if updated_stale || reset_ts.is_none() {
             PoolBand::Unknown
-        } else if h < 0.75 {
+        } else if margin <= PACE_TIGHT_MARGIN_PCT + 1e-9 {
             PoolBand::Tight
         } else {
             PoolBand::Ok
@@ -846,7 +838,7 @@ fn evaluate_model_pools(
         }
     }
 
-    (worst_band, min_headroom, any_stale)
+    (worst_band, min_margin, any_stale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1144,8 +1136,8 @@ fn select(
             effort: String,
             effort_capped: bool,
             band: PoolBand,
-            headroom: f64,
-            headroom_rank: i32,
+            margin: f64,
+            margin_rank: i32,
             stale: bool,
             need_miss: bool,
             group_index: usize,
@@ -1190,10 +1182,11 @@ fn select(
                         skip_notes.push(format!("{}[vendor]", spec.id));
                         continue;
                     }
-                    let (band, headroom, stale) =
+                    let (band, margin, stale) =
                         evaluate_model_pools(&catalog, spec, quotas, now_epoch_secs);
-                    if band == PoolBand::Empty
-                        || (band == PoolBand::Reserve && req.stakes != Stakes::Critical)
+                    if role != "driver"
+                        && (band == PoolBand::Empty
+                            || (band == PoolBand::Reserve && req.stakes != Stakes::Critical))
                     {
                         any_quota_block = true;
                         skip_notes.push(format!("{}:{}[{}]", spec.provider_instance, spec.id, band.as_str()));
@@ -1232,8 +1225,8 @@ fn select(
                         effort,
                         effort_capped,
                         band,
-                        headroom,
-                        headroom_rank: headroom_priority_rank(band, headroom),
+                        margin,
+                        margin_rank: margin_priority_rank(band, margin),
                         stale,
                         need_miss,
                         group_index,
@@ -1251,27 +1244,27 @@ fn select(
             continue;
         }
 
-        if role != "driver" && req.stakes != Stakes::Critical {
-            let best_g0_headroom = eligible
+        if role != "driver" && req.stakes == Stakes::Routine {
+            let best_g0_margin = eligible
                 .iter()
                 .filter(|c| {
                     c.band == PoolBand::Ok
                         && !c.need_miss
                         && c.group_index == 0
-                        && c.headroom.is_finite()
+                        && c.margin.is_finite()
                 })
-                .map(|c| c.headroom)
+                .map(|c| c.margin)
                 .reduce(f64::max);
-            if let Some(g0_h) = best_g0_headroom
-                && g0_h < SURPLUS_G0_MAX_HEADROOM
+            if let Some(g0_m) = best_g0_margin
+                && g0_m < SURPLUS_G0_MAX_MARGIN_PCT
             {
                 for cand in &mut eligible {
                     if cand.group_index == 1
                         && cand.band == PoolBand::Ok
                         && !cand.need_miss
-                        && cand.headroom.is_finite()
-                        && cand.headroom >= SURPLUS_G1_MIN_HEADROOM
-                        && cand.headroom - g0_h >= SURPLUS_MIN_HEADROOM_GAP - 1e-9
+                        && cand.margin.is_finite()
+                        && cand.margin >= SURPLUS_G1_MIN_MARGIN_PCT
+                        && cand.margin - g0_m >= SURPLUS_MIN_MARGIN_GAP_PCT - 1e-9
                     {
                         cand.effective_group_index = 0;
                         cand.surplus_promoted = true;
@@ -1280,17 +1273,43 @@ fn select(
             }
         }
 
-        eligible.sort_by_key(|c| {
-            (
-                c.band,
-                c.need_miss,
-                c.effective_group_index,
-                c.headroom_rank,
-                c.uses_24h,
-                c.peer_index,
-                c.instance_index,
-            )
-        });
+        if role == "driver" {
+            // Driver never applies quota brakes (tight/reserve/empty) or peer rotation;
+            // worker braking preserves remaining quota for the driver.
+            eligible.sort_by_key(|c| (c.effective_group_index, c.peer_index, c.instance_index));
+        } else if matches!(req.stakes, Stakes::High | Stakes::Critical) {
+            // High and Critical tasks never evade g0 or need-matched specialists due to Tight;
+            // within the same group, prefer healthier peers by actual band and margin bucket.
+            eligible.sort_by_key(|c| {
+                let effective_band = if c.band == PoolBand::Tight {
+                    PoolBand::Ok
+                } else {
+                    c.band
+                };
+                (
+                    effective_band,
+                    c.need_miss,
+                    c.effective_group_index,
+                    c.band,
+                    c.margin_rank,
+                    c.uses_24h,
+                    c.peer_index,
+                    c.instance_index,
+                )
+            });
+        } else {
+            eligible.sort_by_key(|c| {
+                (
+                    c.band,
+                    c.need_miss,
+                    c.effective_group_index,
+                    c.margin_rank,
+                    c.uses_24h,
+                    c.peer_index,
+                    c.instance_index,
+                )
+            });
+        }
 
         let best = &eligible[0];
         let need_note = match &req.need {
@@ -1298,8 +1317,8 @@ fn select(
             Some(tag) => format!(" need={tag}"),
             None => String::new(),
         };
-        let hr_str = if best.headroom.is_finite() {
-            format!(" h={:.2}", best.headroom)
+        let margin_str = if best.margin.is_finite() {
+            format!(" m={:+.1}%", best.margin)
         } else {
             String::new()
         };
@@ -1319,7 +1338,7 @@ fn select(
             best.spec.id,
             best.effort,
             best.band.as_str(),
-            hr_str,
+            margin_str,
             group_str,
             best.uses_24h,
         );
@@ -1636,13 +1655,13 @@ mod tests {
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now).unwrap();
         assert_eq!(d.model, "gemini-4-neon");
 
-        // At 8% remaining (Reserve band), routine/high are shed, but critical is admitted.
+        // At 4.5% remaining (Reserve band, <= 5%), routine/high are shed, but critical is admitted.
         let reserve_quotas = vec![
-            make_quota("codex-weekly", 8.0, week_reset, now),
-            make_quota("claude-weekly", 8.0, week_reset, now),
-            make_quota("claude-fable-weekly", 8.0, week_reset, now),
-            make_quota("gemini-weekly", 8.0, week_reset, now),
-            make_quota("google-ai-plan-monthly", 8.0, month_reset, now),
+            make_quota("codex-weekly", 4.5, week_reset, now),
+            make_quota("claude-weekly", 4.5, week_reset, now),
+            make_quota("claude-fable-weekly", 4.5, week_reset, now),
+            make_quota("gemini-weekly", 4.5, week_reset, now),
+            make_quota("google-ai-plan-monthly", 4.5, month_reset, now),
         ];
         assert_eq!(
             select_route(DEFAULT_MODELS_TOML, &base_req("edit"), None, &reserve_quotas, &HashMap::new(), now)
@@ -1805,26 +1824,30 @@ mod tests {
             assert_eq!(d.model, "gemini-4-neon");
             assert_eq!(d.options_json["thought_level"], effort);
         }
+        // Driver stays on its primary model even when quotas are Empty (<= 3%);
+        // worker braking preserves capacity for the driver.
         let spent = [make_quota("gemini-weekly", 2., now + 86400, now)];
-        for (stakes, model) in [
-            (Stakes::High, "gpt-6.3-astra"),
-            (Stakes::Critical, "gpt-6.3-astra"),
-        ] {
+        for stakes in [Stakes::High, Stakes::Critical] {
             let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent, now).unwrap();
-            assert_eq!(d.model, model);
+            assert_eq!(d.model, "gemini-4-neon");
         }
         let spent_both = [
             make_quota("gemini-weekly", 2., now + 86400, now),
             make_quota("codex-weekly", 2., now + 86400, now),
         ];
-        for (stakes, model) in [
-            (Stakes::High, "claude-fable-5-2"),
-            (Stakes::Critical, "claude-fable-5-2"),
-        ] {
+        for stakes in [Stakes::High, Stakes::Critical] {
             let d =
                 select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent_both, now).unwrap();
-            assert_eq!(d.model, model);
+            assert_eq!(d.model, "gemini-4-neon");
         }
+        // When the primary driver model is unavailable in live capabilities, driver falls back to the next provider.
+        let no_gemini = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]}
+        ]});
+        let d_fallback =
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &no_gemini, &spent, now).unwrap();
+        assert_eq!(d_fallback.model, "gpt-6.3-astra");
         let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
             "models":[{"id":"gpt-6.3-astra", "efforts":["medium"]}]}]});
         let d = select_driver(
@@ -2061,17 +2084,17 @@ mod tests {
     }
 
     #[test]
-    fn within_group_headroom_bucket_prefers_surplus_peer_and_rotates_within_bucket() {
+    fn within_group_margin_bucket_prefers_surplus_peer_and_rotates_within_bucket() {
         let now = 1_800_000_000;
-        let full_week = now + 7 * 86_400; // f_rem = 1.0 -> headroom == remaining_pct / 100
+        let full_week = now + 7 * 86_400; // rem_time_pct = 100.0 -> margin == remaining_pct - 100.0
 
-        // In design R3 g0 (gpt-6.3-astra | claude-fable-5-2 | gemini-4-neon), claude has headroom
-        // 1.00 (bucket 6) while codex and gemini have 0.80 (bucket 5). Claude wins even with higher uses.
+        // In design R3 g0 (gpt-6.3-astra | claude-fable-5-2 | gemini-4-neon), claude has margin
+        // 0.0% (bucket 0) while codex and gemini have -3.0% (bucket +2). Claude wins even with higher uses.
         let skewed_quotas = vec![
-            make_quota("codex-weekly", 80.0, full_week, now),
+            make_quota("codex-weekly", 97.0, full_week, now),
             make_quota("claude-weekly", 100.0, full_week, now),
             make_quota("claude-fable-weekly", 100.0, full_week, now),
-            make_quota("gemini-weekly", 80.0, full_week, now),
+            make_quota("gemini-weekly", 97.0, full_week, now),
         ];
         let mut req = base_req("design");
         req.stakes = Stakes::Critical;
@@ -2080,13 +2103,13 @@ mod tests {
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &skewed_quotas, &uses, now).unwrap();
         assert_eq!(d.model, "claude-fable-5-2");
 
-        // When codex and claude are in the same 0.15 headroom bucket (0.92 vs 1.00 -> both bucket 6)
-        // while gemini remains in bucket 5 (0.80), local 24h uses rotates cleanly back to gpt-6.3-astra.
+        // When codex and claude are in the same 2% margin bucket (-1.5% vs -0.5% -> both [-2%, 0%))
+        // while gemini is in a worse bucket (-3.5%), local 24h uses rotates cleanly back to gpt-6.3-astra.
         let near_equal_quotas = vec![
-            make_quota("codex-weekly", 92.0, full_week, now),
-            make_quota("claude-weekly", 100.0, full_week, now),
-            make_quota("claude-fable-weekly", 100.0, full_week, now),
-            make_quota("gemini-weekly", 80.0, full_week, now),
+            make_quota("codex-weekly", 98.5, full_week, now),
+            make_quota("claude-weekly", 99.5, full_week, now),
+            make_quota("claude-fable-weekly", 99.5, full_week, now),
+            make_quota("gemini-weekly", 96.5, full_week, now),
         ];
         let d_rot =
             select_route(DEFAULT_MODELS_TOML, &req, None, &near_equal_quotas, &uses, now).unwrap();
@@ -2096,19 +2119,19 @@ mod tests {
     #[test]
     fn non_critical_surplus_soft_spill_promotes_g1_without_affecting_critical_driver_or_g2() {
         let now = 1_800_000_000;
-        let half_week = now + 302_400; // f_rem = 0.50 -> headroom = 2 * remaining_pct / 100
+        let half_week = now + 302_400; // rem_time_pct = 50.0 -> margin = remaining_pct - 50.0
 
-        // codex h = 0.84 (< 1.00), claude h = 1.60 (>= 1.00, gap = 0.76 >= 0.25), gemini h = 0.90.
+        // codex m = -3.0% (< 0%, Ok), gemini m = -2.0% (< 0%, Ok), claude m = +10.0% (>= 0%, gap >= 5%).
         let surplus_quotas = vec![
-            make_quota("codex-weekly", 42.0, half_week, now),
-            make_quota("gemini-weekly", 45.0, half_week, now),
-            make_quota("claude-weekly", 80.0, half_week, now),
-            make_quota("claude-fable-weekly", 80.0, half_week, now),
-            make_quota("google-ai-plan-monthly", 45.0, now + 1_296_000, now),
+            make_quota("codex-weekly", 47.0, half_week, now),
+            make_quota("gemini-weekly", 48.0, half_week, now),
+            make_quota("claude-weekly", 60.0, half_week, now),
+            make_quota("claude-fable-weekly", 60.0, half_week, now),
+            make_quota("google-ai-plan-monthly", 48.0, now + 1_296_000, now),
         ];
 
-        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-4-neon, max h=0.90 < 1.00) soft-spills
-        // to g1 claude-sonnet-5-5 (h=1.60, gap=0.70 >= 0.25).
+        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-4-neon, max m=-2.0% < 0%) soft-spills
+        // to g1 claude-sonnet-5-5 (m=+10.0%, gap=12.0% >= 5.0%).
         let d_exp = select_route(
             DEFAULT_MODELS_TOML,
             &base_req("experiment"),
@@ -2121,12 +2144,12 @@ mod tests {
         assert_eq!(d_exp.model, "claude-sonnet-5-5");
         assert!(d_exp.rationale.contains("g1->g0"), "rationale={}", d_exp.rationale);
 
-        // If g0 is at or above pace (h >= 1.00), g0 stays primary even if g1 has much higher headroom.
+        // If g0 is at or above pace (m >= 0.0%), g0 stays primary even if g1 has much higher margin.
         let on_pace_quotas = vec![
-            make_quota("codex-weekly", 55.0, half_week, now),  // h = 1.10
-            make_quota("gemini-weekly", 55.0, half_week, now), // h = 1.10
-            make_quota("claude-weekly", 100.0, half_week, now), // h = 2.00
-            make_quota("claude-fable-weekly", 100.0, half_week, now),
+            make_quota("codex-weekly", 51.0, half_week, now),  // m = +1.0%
+            make_quota("gemini-weekly", 51.0, half_week, now), // m = +1.0%
+            make_quota("claude-weekly", 90.0, half_week, now), // m = +40.0%
+            make_quota("claude-fable-weekly", 90.0, half_week, now),
         ];
         let d_keep = select_route(
             DEFAULT_MODELS_TOML,
@@ -2139,19 +2162,18 @@ mod tests {
         .unwrap();
         assert_eq!(d_keep.model, "gpt-6.2-sol");
 
-        // experiment R1 (routine) with anthropic excluded: g2 is gemini-helium (g2 last-resort),
-        // which must NOT be soft-promoted ahead of g0 even if codex is behind pace and gemini has surplus.
+        // g2 (last-resort) must NOT be soft-promoted ahead of g0/g1 even when g2 has large surplus.
         let gemini_surplus = vec![
-            make_quota("codex-weekly", 42.0, half_week, now),   // h = 0.84
-            make_quota("gemini-weekly", 80.0, half_week, now),  // h = 1.60
-            make_quota("claude-weekly", 42.0, half_week, now),  // h = 0.84
-            make_quota("claude-fable-weekly", 42.0, half_week, now),
+            make_quota("codex-weekly", 47.0, half_week, now),   // m = -3.0%
+            make_quota("gemini-weekly", 80.0, half_week, now),  // m = +30.0%
+            make_quota("claude-weekly", 47.0, half_week, now),  // m = -3.0%
+            make_quota("claude-fable-weekly", 47.0, half_week, now),
         ];
         let mut read_g2 = base_req("read");
-        read_g2.est_ctx_tok = 150_000; // skips Haiku (100k cap), leaving g1=luna (h=0.84) and g2=flash-lite
+        read_g2.est_ctx_tok = 150_000; // skips Haiku (100k cap), leaving g1=luna (m=-3%) and g2=flash-lite
         let g2_quotas = vec![
-            make_quota("codex-weekly", 42.0, half_week, now), // h = 0.84
-            make_quota("google-ai-plan-monthly", 90.0, now + 1_296_000, now), // h = 1.80
+            make_quota("codex-weekly", 47.0, half_week, now), // m = -3.0%
+            make_quota("google-ai-plan-monthly", 90.0, now + 1_296_000, now), // m = +40.0%
         ];
         let d_g2 = select_route(
             DEFAULT_MODELS_TOML,
@@ -2164,8 +2186,8 @@ mod tests {
         .unwrap();
         assert_eq!(d_g2.model, "gpt-6-luna");
 
-        // experiment R3 (critical): g0=(gpt-6.3-astra | claude-fable-5-2, max h=0.84) must NOT
-        // soft-spill to g1 gemini-4-neon (h=1.60) because critical stakes never soft-spill.
+        // experiment R3 (critical): g0=(gpt-6.3-astra | claude-fable-5-2, max m=-3%) must NOT
+        // soft-spill to g1 gemini-4-neon (m=+30%) because critical stakes never soft-spill.
         let mut crit_exp = base_req("experiment");
         crit_exp.stakes = Stakes::Critical;
         let d_crit = select_route(
@@ -2179,7 +2201,7 @@ mod tests {
         .unwrap();
         assert_eq!(d_crit.model, "gpt-6.3-astra");
 
-        // driver must NOT soft-spill from g0 (gemini-4-neon, h=0.90) to g2 (claude-fable-5-2, h=1.60).
+        // driver must NOT soft-spill from g0 (gemini-4-neon) to g2 (claude-fable-5-2).
         let caps = json!({"providers":[
             {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
             {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2", "claude-opus-5-5"]},
@@ -2195,6 +2217,260 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d_drv.model, "gemini-4-neon");
+    }
+
+    #[test]
+    fn pace_margin_brakes_ignore_5h_skip_driver_and_preserve_critical_models() {
+        let now = 1_800_000_000;
+        let early_week = now + 165 * 3600; // rem_time_pct ~= 98.21% (3h after reset)
+        let near_reset = now + 17 * 3600;  // rem_time_pct ~= 10.12% (17h before reset)
+        let very_near = now + 3 * 3600;    // rem_time_pct ~= 1.79% (3h before reset)
+
+        // 1. 5% pace-excess brake (Tight) works immediately even early in the week,
+        //    and 10% remaining near reset is Ok (not falsely blocked as Reserve).
+        let early_quotas = vec![
+            make_quota("gemini-weekly", 93.0, early_week, now), // m = -5.2% -> Tight
+            make_quota("codex-weekly", 96.0, early_week, now),  // m = -2.2% -> Ok (bucket +2)
+            make_quota("claude-weekly", 10.0, near_reset, now), // m = -0.1% -> Ok (bucket +1)
+            make_quota("claude-fable-weekly", 39.0, near_reset, now),
+        ];
+        // edit R1 g0 = sol | helium | sonnet: Claude (-0.1%) beats Codex (-2.2%) and Tight Gemini (-5.2%).
+        let d_edit = select_route(
+            DEFAULT_MODELS_TOML,
+            &base_req("edit"),
+            None,
+            &early_quotas,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_edit.model, "claude-sonnet-5-5");
+
+        // Excluding anthropic: Codex (-2.2%, Ok) beats Gemini (-5.2%, Tight) even with higher uses_24h.
+        let mut edit_no_claude = base_req("edit");
+        edit_no_claude.exclude_vendors = vec!["anthropic".into()];
+        let mut uses = HashMap::new();
+        uses.insert("gpt-6.2-sol".to_string(), 30);
+        let d_codex = select_route(
+            DEFAULT_MODELS_TOML,
+            &edit_no_claude,
+            None,
+            &early_quotas,
+            &uses,
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_codex.model, "gpt-6.2-sol");
+
+        // 2. Remaining <= 5% triggers Reserve regardless of positive pace margin!
+        let reserve_ahead_of_pace = vec![
+            make_quota("codex-weekly", 5.0, very_near, now), // m = +3.2%, but remaining <= 5% -> Reserve
+            make_quota("claude-weekly", 5.0, very_near, now),
+            make_quota("claude-fable-weekly", 5.0, very_near, now),
+            make_quota("gemini-weekly", 5.0, very_near, now),
+            make_quota("google-ai-plan-monthly", 5.0, now + 86_400, now),
+        ];
+        assert_eq!(
+            select_route(
+                DEFAULT_MODELS_TOML,
+                &base_req("edit"),
+                None,
+                &reserve_ahead_of_pace,
+                &HashMap::new(),
+                now
+            )
+            .unwrap_err()
+            .code,
+            "quota_exhausted"
+        );
+        let mut crit_edit = base_req("edit");
+        crit_edit.stakes = Stakes::Critical;
+        assert!(
+            select_route(
+                DEFAULT_MODELS_TOML,
+                &crit_edit,
+                None,
+                &reserve_ahead_of_pace,
+                &HashMap::new(),
+                now
+            )
+            .is_ok()
+        );
+
+        // 3. Driver never applies Tight, Reserve, or Empty brakes.
+        let caps = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]},
+            {"providerInstanceId":"antigravity","models":["gemini-4-neon"]}
+        ]});
+        let driver_tight = vec![
+            make_quota("gemini-weekly", 70.0, early_week, now), // m = -28.2% (Tight)
+            make_quota("codex-weekly", 98.0, early_week, now),  // m = -0.2% (Ok)
+        ];
+        assert_eq!(
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_tight, now)
+                .unwrap()
+                .model,
+            "gemini-4-neon"
+        );
+        let driver_reserve = vec![
+            make_quota("gemini-weekly", 4.0, near_reset, now), // remaining = 4% (Reserve)
+            make_quota("codex-weekly", 98.0, early_week, now),
+        ];
+        assert_eq!(
+            select_driver(DEFAULT_MODELS_TOML, Stakes::Routine, 2000, &caps, &driver_reserve, now)
+                .unwrap()
+                .model,
+            "gemini-4-neon"
+        );
+        let driver_empty = vec![
+            make_quota("gemini-weekly", 2.0, near_reset, now), // remaining = 2% (Empty)
+            make_quota("codex-weekly", 98.0, early_week, now),
+        ];
+        assert_eq!(
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_empty, now)
+                .unwrap()
+                .model,
+            "gemini-4-neon"
+        );
+
+        // 4. High and Critical tasks do NOT evade g0 or need-matched specialists to g1 when g0 is Tight.
+        // experiment R3 (critical): g0 = (gpt-6.3-astra | claude-fable-5-2), g1 = gemini-4-neon.
+        let half_week = now + 302_400;
+        let g0_tight_g1_ok = vec![
+            make_quota("codex-weekly", 40.0, half_week, now),       // m = -10% (Tight)
+            make_quota("claude-weekly", 40.0, half_week, now),      // m = -10% (Tight)
+            make_quota("claude-fable-weekly", 40.0, half_week, now),// m = -10% (Tight)
+            make_quota("gemini-weekly", 80.0, half_week, now),      // m = +30% (Ok)
+        ];
+        let mut crit_exp = base_req("experiment");
+        crit_exp.stakes = Stakes::Critical;
+        let d_crit_exp = select_route(
+            DEFAULT_MODELS_TOML,
+            &crit_exp,
+            None,
+            &g0_tight_g1_ok,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_crit_exp.model, "gpt-6.3-astra");
+        assert!(d_crit_exp.rationale.contains("tight"), "rationale={}", d_crit_exp.rationale);
+
+        // read R2 (high): g0 = (gemini-helium | claude-opus-5-5), g1 = gpt-6.1-terra.
+        // Even when both g0 peers are Tight and g1 is Ok, High keeps g0 instead of evading to g1.
+        let read_r2_g0_tight = vec![
+            make_quota("gemini-weekly", 40.0, half_week, now),      // m = -10% (Tight)
+            make_quota("claude-weekly", 40.0, half_week, now),      // m = -10% (Tight)
+            make_quota("codex-weekly", 80.0, half_week, now),       // m = +30% (Ok)
+        ];
+        let mut high_read = base_req("read");
+        high_read.stakes = Stakes::High;
+        let d_high_read = select_route(
+            DEFAULT_MODELS_TOML,
+            &high_read,
+            None,
+            &read_r2_g0_tight,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_high_read.model, "gemini-helium");
+        assert!(d_high_read.rationale.contains("tight"), "rationale={}", d_high_read.rationale);
+
+        // High still prefers an Ok peer inside the same g0 peer group (edit R2: neon | sonnet | astra),
+        // and still enforces Reserve (<= 5%) blocking.
+        let mut high_edit = base_req("edit");
+        high_edit.stakes = Stakes::High;
+        let d_high_edit = select_route(
+            DEFAULT_MODELS_TOML,
+            &high_edit,
+            None,
+            &g0_tight_g1_ok,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_high_edit.model, "gemini-4-neon");
+        assert_eq!(
+            select_route(
+                DEFAULT_MODELS_TOML,
+                &high_edit,
+                None,
+                &reserve_ahead_of_pace,
+                &HashMap::new(),
+                now
+            )
+            .unwrap_err()
+            .code,
+            "quota_exhausted"
+        );
+
+        // High also keeps need-matched specialist (view R2 need=vision -> gemini-4-carbon) when Tight.
+        let mut high_view_vis = base_req("view");
+        high_view_vis.stakes = Stakes::High;
+        high_view_vis.need = Some("vision".into());
+        let d_high_vis = select_route(
+            DEFAULT_MODELS_TOML,
+            &high_view_vis,
+            None,
+            &read_r2_g0_tight,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_high_vis.model, "gemini-4-carbon");
+
+        // Within the same g0 peer group (design R3: astra | fable | neon), Critical still prefers
+        // an Ok peer over Tight peers without leaving g0.
+        let mut crit_design = base_req("design");
+        crit_design.stakes = Stakes::Critical;
+        let d_crit_design = select_route(
+            DEFAULT_MODELS_TOML,
+            &crit_design,
+            None,
+            &g0_tight_g1_ok,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_crit_design.model, "gemini-4-neon");
+
+        // Explicit override_model also succeeds when its pool is Tight.
+        let mut ov = base_req("edit");
+        ov.override_model = Some("gpt-6.2-sol".into());
+        ov.override_reason = Some("designated model".into());
+        let d_ov = select_route(
+            DEFAULT_MODELS_TOML,
+            &ov,
+            None,
+            &g0_tight_g1_ok,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_ov.model, "gpt-6.2-sol");
+
+        // 5. 5-hour windows (*-5h) are completely ignored by routing.
+        let spent_5h_only = vec![
+            make_quota("gemini-weekly", 80.0, half_week, now),
+            make_quota("gemini-5h", 0.0, now + 3600, now),
+            make_quota("codex-weekly", 40.0, half_week, now), // Tight
+            make_quota("claude-weekly", 40.0, half_week, now), // Tight
+        ];
+        let mut edit_5h = base_req("edit");
+        edit_5h.stakes = Stakes::High;
+        let d_5h = select_route(
+            DEFAULT_MODELS_TOML,
+            &edit_5h,
+            None,
+            &spent_5h_only,
+            &HashMap::new(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(d_5h.model, "gemini-4-neon");
+        assert!(d_5h.rationale.contains("ok"), "rationale={}", d_5h.rationale);
     }
 
     #[test]
