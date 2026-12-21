@@ -1495,16 +1495,58 @@ mod tests {
         uses.insert("gpt-6.2-sol".to_string(), 1);
         let r2 = select_route(DEFAULT_MODELS_TOML, &rev, None, &[], &uses, now).unwrap();
         assert_eq!(r2.model, "gemini-helium");
+        assert_eq!(r2.effort_value, "high");
 
-        // Experiment R1 prefers gpt-6.2-sol directly over helium.
         let exp = select_route(DEFAULT_MODELS_TOML, &base_req("experiment"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(exp.model, "gpt-6.2-sol");
+
+        // After one Sol use, both R1 ladders rotate to Helium at xhigh.
+        for kind in ["edit", "experiment"] {
+            let d = select_route(DEFAULT_MODELS_TOML, &base_req(kind), None, &[], &uses, now).unwrap();
+            assert_eq!(d.model, "gemini-helium");
+            assert_eq!(d.options_json, json!({"thought_level": "xhigh"}));
+        }
 
         // Run R1 uses shared isolation and reliable medium-effort fast tier (helium/terra/sonnet at medium).
         let run = select_route(DEFAULT_MODELS_TOML, &base_req("run"), None, &[], &HashMap::new(), now).unwrap();
         assert_eq!(run.isolation, "shared");
         assert_eq!(run.model, "gemini-helium");
         assert_eq!(run.effort_value, "medium");
+    }
+
+    #[test]
+    fn helium_endpoints_share_vendor_but_have_distinct_efforts_and_pools() {
+        let now = 1_800_000_000;
+        let mut quotas = healthy_quotas(now);
+        let pick = |q: &RouteRequest, pools: &[QuotaEntry]| {
+            select_route(DEFAULT_MODELS_TOML, q, None, pools, &HashMap::new(), now)
+        };
+        let mut req = base_req("review");
+        req.exclude_vendors = vec!["anthropic".into()];
+        req.need = Some("security".into());
+        req.est_ctx_tok = 786_432; // 75% of the unified window
+        let weekly = pick(&req, &quotas).unwrap();
+        assert_eq!(weekly.model, "gemini-helium");
+        assert_eq!(weekly.options_json, json!({"thought_level": "high"}));
+
+        let google = quotas.iter_mut().find(|q| q.pool == "gemini-weekly").unwrap();
+        google.remaining_pct = 2.0;
+        let monthly = pick(&req, &quotas).unwrap();
+        assert_eq!(monthly.model, "google-ai-plan/gemini-helium");
+        assert_eq!(monthly.options_json, json!({"variant": "high"}));
+        assert_eq!(monthly.quota_pools, ["google-ai-plan-monthly"]);
+        req.override_model = Some(monthly.model);
+        req.override_reason = Some("check monthly endpoint".into());
+        req.override_effort = Some("minimal".into());
+        assert_eq!(pick(&req, &quotas).unwrap().effort_value, "minimal");
+        req.est_ctx_tok += 1;
+        assert_eq!(pick(&req, &quotas).unwrap_err().code, "context_limit_exceeded");
+        req.est_ctx_tok -= 1;
+        req.exclude_vendors = vec!["google".into()];
+        assert_eq!(pick(&req, &quotas).unwrap_err().code, "blocked_no_independent_vendor");
+
+        req.override_model = Some("google-ai-plan/gemini-4-hydrogen".into());
+        assert_eq!(pick(&req, &quotas).unwrap_err().code, "unknown_model");
     }
 
     #[test]
@@ -1788,6 +1830,7 @@ mod tests {
                     "providerInstanceId": "opencode", "canRunChildTask": true,
                     "models": [
                         {"id": "google-ai-plan/gemini-3.5-flash-lite"}, {"id": "google-ai-plan/gemini-4-carbon"},
+                        {"id": "google-ai-plan/gemini-helium"},
                         {"id": "google-ai-plan/gemini-4-hydrogen"}, {"id": "google-ai-plan/gemini-4-neon"},
                         {"id": "google-ai-plan/gemini-flash-lite-latest"}, {"id": "opencode/big-pickle"},
                         {"id": "opencode/deepseek-v4.1-flash-free"}, {"id": "opencode/flint-v1.1-free"},
@@ -2130,7 +2173,7 @@ mod tests {
             make_quota("google-ai-plan-monthly", 48.0, now + 1_296_000, now),
         ];
 
-        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-4-neon, max m=-2.0% < 0%) soft-spills
+        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-helium, max m=-2.0% < 0%) soft-spills
         // to g1 claude-sonnet-5-5 (m=+10.0%, gap=12.0% >= 5.0%).
         let d_exp = select_route(
             DEFAULT_MODELS_TOML,
@@ -2496,6 +2539,24 @@ mod tests {
                 .flat_map(|m| m.quota_pools.iter().map(String::as_str))
                 .collect()
         };
+
+        // Bundled catalog only. Users can still supply single-vendor catalogs.
+        let ladders = catalog.ladders.iter().map(|(k, v)| (k.as_str(), v));
+        for (kind, ladder) in ladders.chain([("driver", catalog.driver.as_ref().unwrap())]) {
+            for r in 1..=3 {
+                let vendors: HashSet<_> = ladder
+                    .rung(r)
+                    .iter()
+                    .flat_map(|g| parse_group(g).unwrap())
+                    .map(|(m, _)| vendor_of(m))
+                    .collect();
+                let min = match (kind, r) {
+                    ("review", _) | ("design", 3) => 3,
+                    _ => 2,
+                };
+                assert!(vendors.len() >= min, "{kind}.rung{r} has only {vendors:?}");
+            }
+        }
 
         // 1. Review anti-monopoly invariant: no rung may strand a 3rd vendor in g1 behind a 2-vendor g0,
         // and all three active vendors must be reachable across single-vendor exclusions under healthy quotas.

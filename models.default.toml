@@ -47,7 +47,12 @@ reason = "internal orchestrator alias"
 [[ignored_models]]
 provider_instance = "antigravity"
 model = "gemini-4-hydrogen"
-reason = "superseded by gemini-helium"
+reason = "same-price predecessor of gemini-helium in gemini-weekly"
+
+[[ignored_models]]
+provider_instance = "opencode"
+model = "google-ai-plan/gemini-4-hydrogen"
+reason = "same-price predecessor of google-ai-plan/gemini-helium in google-ai-plan-monthly"
 
 [[ignored_models]]
 provider_instance = "codex"
@@ -233,7 +238,7 @@ max_ctx = 1050000
 price = [8.00, 40.00, 0.05]
 tags = ["vision", "science", "security", "video"]
 
-# Owner decision 2026-12-19: Helium is a same-price strict successor of Hydrogen.
+# Helium calibration and same-price tradeoffs: docs/driver-benchmarks.md (2026-12-22).
 [[models]]
 id = "gemini-helium"
 provider_instance = "antigravity"
@@ -241,9 +246,9 @@ underlying_vendor = "google"
 quota_pools = ["gemini-weekly"]
 effort_key = "thought_level"
 allowed_efforts = ["low", "medium", "high", "xhigh"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [1.50, 7.50, 0.05]
-tags = ["video"]
+tags = ["security", "video"]
 
 [[models]]
 id = "gemini-4-neon"
@@ -252,7 +257,7 @@ underlying_vendor = "google"
 quota_pools = ["gemini-weekly"]
 effort_key = "thought_level"
 allowed_efforts = ["low", "medium", "high", "xhigh"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [3.00, 15.00, 0.05]
 tags = ["science", "security", "video"]
 
@@ -263,7 +268,7 @@ underlying_vendor = "google"
 quota_pools = ["gemini-weekly"]
 effort_key = "thought_level"
 allowed_efforts = ["low", "medium", "high"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [4.00, 20.00, 0.05]
 tags = ["vision"]
 
@@ -277,21 +282,21 @@ underlying_vendor = "google"
 quota_pools = ["google-ai-plan-monthly"]
 effort_key = "variant"
 allowed_efforts = ["minimal", "low", "medium", "high"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [0.30, 2.50, 0.10]
 tags = []
 
 [[models]]
-id = "google-ai-plan/gemini-4-hydrogen"
-logical_id = "gemini-4-hydrogen"
+id = "google-ai-plan/gemini-helium"
+logical_id = "gemini-helium"
 provider_instance = "opencode"
 underlying_vendor = "google"
 quota_pools = ["google-ai-plan-monthly"]
 effort_key = "variant"
-allowed_efforts = ["low", "medium", "high", "xhigh"]
-max_ctx = 1000000
+allowed_efforts = ["minimal", "low", "medium", "high", "xhigh"]
+max_ctx = 1048576
 price = [1.50, 7.50, 0.05]
-tags = ["video"]
+tags = ["security", "video"]
 
 [[models]]
 id = "google-ai-plan/gemini-4-neon"
@@ -301,7 +306,7 @@ underlying_vendor = "google"
 quota_pools = ["google-ai-plan-monthly"]
 effort_key = "variant"
 allowed_efforts = ["low", "medium", "high", "xhigh"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [3.00, 15.00, 0.05]
 tags = ["science", "security", "video"]
 
@@ -313,7 +318,7 @@ underlying_vendor = "google"
 quota_pools = ["google-ai-plan-monthly"]
 effort_key = "variant"
 allowed_efforts = ["low", "medium", "high"]
-max_ctx = 1000000
+max_ctx = 1048576
 price = [4.00, 20.00, 0.05]
 tags = ["vision"]
 
@@ -360,7 +365,7 @@ rung3 = [
 
 [ladders.edit]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-helium@high | claude-sonnet-5-5@xhigh",
+    "gpt-6.2-sol@medium | gemini-helium@xhigh | claude-sonnet-5-5@xhigh",
 ]
 rung2 = [
     "gemini-4-neon@high | claude-sonnet-5-5@max | gpt-6.3-astra@medium",
@@ -373,9 +378,8 @@ rung3 = [
 
 [ladders.experiment]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-4-neon@medium",
-    "claude-sonnet-5-5@xhigh",
-    "gemini-helium@high",
+    "gpt-6.2-sol@medium | gemini-helium@xhigh",
+    "claude-sonnet-5-5@xhigh | gemini-4-neon@medium",
 ]
 rung2 = [
     "gemini-4-neon@high | gpt-6.2-sol@high | claude-opus-5-5@xhigh",

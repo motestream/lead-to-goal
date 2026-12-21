@@ -55,7 +55,7 @@ The optional top-level `[driver]` uses the same provider, context and live effor
 
 | Wake input | Main work | First choice | Other pools in order |
 | --- | --- | --- | --- |
-| `routine` | Report known results, reconcile queues | Neon medium | Astra 6.3 medium, Opus 5.5 medium |
+| `routine` | Report known results, reconcile queues | Neon medium | Astra 6.3 medium, Fable 5.2 medium, Opus 5.5 medium |
 | `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Neon high | Astra 6.3 high, Fable 5.2 high, Opus 5.5 high |
 | `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Neon xhigh | Astra 6.3 xhigh, Fable 5.2 xhigh, Opus 5.5 xhigh |
 
@@ -79,7 +79,19 @@ Use `ltg models refresh --cwd <repo> --host t3` with the host's capabilities on 
 
 ## 6. Calibration evidence
 
-See the [December 2026 driver comparison](driver-benchmarks.md). Automatic effort escalation stops before `persistent`. That host-specific setting requires an explicit override and reason.
+The [December 22, 2026 comparison](driver-benchmarks.md#helium-recalibration-2026-12-22) keeps the ordered driver above. The bundled catalog uses these Helium placements. Automatic escalation stops before `persistent`, which requires an explicit override and reason.
+
+| Effort | Worker routes | Cost proxy |
+| --- | --- | ---: |
+| `medium` | Read R2 and run R1 in `g0`, view R1 in `g1` | 0.29625 |
+| `high` | Run R2 and review R1 in `g0` | 0.59625 |
+| `xhigh` | Edit R1 and experiment R1 in `g0` | 0.89625 |
+
+For experiment R1, Sol medium and Helium xhigh are the primary peers. Sonnet xhigh and Neon medium are the secondary peers. The higher Helium effort closes the gap on repository edits and scientific execution. Review stays at high for its balance of bug fixes, non-hallucination and cost. The `security` and `video` tags are soft preferences subject to the filters in §3.
+
+Antigravity `gemini-helium` draws on the weekly pool. OpenCode `google-ai-plan/gemini-helium` draws on the monthly pool and also offers `minimal`. Both count as Google for exclusions. Both Hydrogen IDs are ignored, including for overrides. For a customized catalog, merge the new endpoint, efforts and ladder changes manually if desired. No Hydrogen request is rewritten.
+
+The bundled Gemini entries use the documented 1,048,576-token limit. The 75% check admits at most 786,432 estimated tokens, subject to smaller host or observed limits. On Helium, Neon and Carbon the window includes both input and output.
 
 ## 7. Model Catalog Recalibration Protocol
 
@@ -97,7 +109,7 @@ When live capabilities report genuinely new or removed models, recalibrate `mode
    - `design`: deep reasoning, tradeoff analysis, long-horizon planning, and factual accuracy.
    - `driver`: goal retention, automation, anomaly recovery, and judgment accuracy (paired with `tools/driver_replay.py` when revisiting the default).
    Never let a single one-sided or missing-cell benchmark overturn head-to-head evidence.
-2. **Effective cost & effort compensation:** Compute `c_eff(effort) = (0.05 + 0.95 * r_cache) * p_in + rho(effort) * p_out` (`rho = 0.02` low/med, `0.06` high, `0.10` xhigh, `0.15` max+). Under flat-rate multi-vendor subscriptions, evaluate equivalence on `(model, effort)` pairs within the rung's cost tier: a vendor may use a higher effort step (or a lower effort of a higher-tier model when supported by matched evidence) to reach equivalence in a rung.
+2. **Effective cost & effort compensation.** Set `r_cache` to the cached read price divided by the input price. Compute `c_eff(effort) = (0.05 + 0.95 * r_cache) * p_in + rho(effort) * p_out` (`rho = 0.02` minimal/low/medium, `0.06` high, `0.10` xhigh, `0.15` max+). Under flat-rate multi-vendor subscriptions, evaluate equivalence on `(model, effort)` pairs within the rung's cost tier. A vendor may use a higher effort step (or a lower effort of a higher-tier model when supported by matched evidence) to reach equivalence in a rung.
 3. **Equivalence band & group semantics (`g0` / `g1` / `g2`):**
    - **`g0` (Primary):** Top `(model, effort)` peer group (`a@eff | b@eff`). Place cross-vendor candidates in the same `g0` peer group whenever they are **Pareto non-dominated** across the kind's primary capability dimensions (split wins across dimensions) or within a **near-tie band (~<= 5 pt head-to-head)**. Use a **singleton `g0`** only when one candidate clearly beats all cross-vendor rung peers by > 5 pt across the majority of primary dimensions without a material deficit on another primary dimension.
    - **`g1` (Qualified Secondary):** Cross-vendor candidates with a real benchmark gap (~5–10 pt) that still satisfy the rung's quality bar; serves vendor-exclusion, `tight` spill, and non-critical `g0 -> g1` surplus soft-spill.
