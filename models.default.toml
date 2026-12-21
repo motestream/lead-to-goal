@@ -91,38 +91,48 @@ reason = "superseded by claude-fable-5-2"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
+model = "claude-opus-5-5"
+reason = "same-price predecessor of claude-opus-5-6 in claude-weekly"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
+model = "claude-sonnet-5-5"
+reason = "same-price predecessor of claude-sonnet-5-6 in claude-weekly"
+
+[[ignored_models]]
+provider_instance = "claudeAgent"
 model = "claude-opus-5"
-reason = "superseded by claude-opus-5-5"
+reason = "superseded by claude-opus-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-opus-4-8"
-reason = "superseded by claude-opus-5-5"
+reason = "superseded by claude-opus-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-opus-4-7"
-reason = "superseded by claude-opus-5-5"
+reason = "superseded by claude-opus-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-opus-4-6"
-reason = "superseded by claude-opus-5-5"
+reason = "superseded by claude-opus-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-opus-4-5"
-reason = "superseded by claude-opus-5-5"
+reason = "superseded by claude-opus-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-sonnet-5"
-reason = "superseded by claude-sonnet-5-5"
+reason = "superseded by claude-sonnet-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
 model = "claude-sonnet-4-6"
-reason = "superseded by claude-sonnet-5-5"
+reason = "superseded by claude-sonnet-5-6"
 
 [[ignored_models]]
 provider_instance = "claudeAgent"
@@ -161,8 +171,9 @@ route_ctx_cap = 100000
 price = [0.10, 0.50, 0.10]
 tags = []
 
+# Claude 5.6 effort sweeps and specialty evidence: docs/driver-benchmarks.md (2026-12-22).
 [[models]]
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 provider_instance = "claudeAgent"
 underlying_vendor = "anthropic"
 quota_pools = ["claude-weekly"]
@@ -170,10 +181,10 @@ effort_key = "effort"
 allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
 max_ctx = 1000000
 price = [2.00, 10.00, 0.05]
-tags = ["cua"]
+tags = ["cua", "vision"]
 
 [[models]]
-id = "claude-opus-5-5"
+id = "claude-opus-5-6"
 provider_instance = "claudeAgent"
 underlying_vendor = "anthropic"
 quota_pools = ["claude-weekly"]
@@ -181,7 +192,7 @@ effort_key = "effort"
 allowed_efforts = ["low", "medium", "high", "xhigh", "max", "ultrathink"]
 max_ctx = 1000000
 price = [4.00, 20.00, 0.05]
-tags = ["cua"]
+tags = ["cua", "vision", "science"]
 
 [[models]]
 id = "claude-fable-5-2"
@@ -324,9 +335,9 @@ tags = ["vision"]
 
 # Main session only. Never rotate the driver on worker counts.
 [driver]
-rung1 = ["gemini-4-neon@medium", "gpt-6.3-astra@medium", "claude-fable-5-2@medium", "claude-opus-5-5@medium"]
-rung2 = ["gemini-4-neon@high", "gpt-6.3-astra@high", "claude-fable-5-2@high", "claude-opus-5-5@high"]
-rung3 = ["gemini-4-neon@xhigh", "gpt-6.3-astra@xhigh", "claude-fable-5-2@xhigh", "claude-opus-5-5@xhigh"]
+rung1 = ["gemini-4-neon@medium", "claude-opus-5-6@medium", "gpt-6.3-astra@medium", "claude-fable-5-2@medium", "claude-sonnet-5-6@medium"]
+rung2 = ["gemini-4-neon@high", "claude-opus-5-6@high", "gpt-6.3-astra@high", "claude-fable-5-2@high", "claude-sonnet-5-6@high"]
+rung3 = ["gemini-4-neon@xhigh", "claude-opus-5-6@xhigh", "gpt-6.3-astra@xhigh", "claude-fable-5-2@xhigh", "claude-sonnet-5-6@xhigh"]
 
 # Ordered fitness ladders (exact 7 verb kinds: read, run, edit, experiment, view, review, design).
 # Within each rung, g0 is the benchmark primary / equivalence peer group ("|" = Pareto non-dominated
@@ -342,91 +353,89 @@ rung1 = [
     "gemini-3.5-flash-lite@low",
 ]
 rung2 = [
-    "gemini-helium@medium | claude-opus-5-5@medium",
+    "gemini-helium@medium | claude-opus-5-6@medium",
     "gpt-6.1-terra@medium",
 ]
 rung3 = [
-    "gemini-4-neon@medium | claude-opus-5-5@high",
+    "gemini-4-neon@medium | claude-opus-5-6@high",
     "gpt-6.2-sol@medium",
 ]
 
 [ladders.run]
 rung1 = [
-    "gemini-helium@medium | gpt-6.1-terra@medium | claude-sonnet-5-5@medium",
+    "gemini-helium@medium | gpt-6.1-terra@medium | claude-sonnet-5-6@medium",
     "claude-haiku-5-5@high",
 ]
 rung2 = [
-    "gemini-helium@high | gpt-6.2-sol@medium | claude-sonnet-5-5@xhigh",
+    "gemini-helium@high | gpt-6.2-sol@medium | claude-opus-5-6@medium",
+    "claude-sonnet-5-6@high",
 ]
 rung3 = [
-    "gemini-4-neon@high | gpt-6.3-astra@high | claude-sonnet-5-5@max",
-    "claude-fable-5-2@high | gpt-6.2-sol@high",
+    "gemini-4-neon@high | gpt-6.3-astra@high | claude-opus-5-6@high",
+    "claude-sonnet-5-6@xhigh | gpt-6.2-sol@high",
 ]
 
 [ladders.edit]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-helium@xhigh | claude-sonnet-5-5@xhigh",
+    "gpt-6.2-sol@medium | gemini-helium@xhigh | claude-sonnet-5-6@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high | claude-sonnet-5-5@max | gpt-6.3-astra@medium",
-    "claude-opus-5-5@xhigh | gpt-6.2-sol@high",
+    "gemini-4-neon@high | claude-opus-5-6@medium | gpt-6.3-astra@medium",
+    "claude-sonnet-5-6@high | gpt-6.2-sol@high",
 ]
 rung3 = [
-    "gpt-6.3-astra@high | claude-fable-5-2@high | gemini-4-neon@xhigh",
-    "claude-opus-5-5@max",
+    "gpt-6.3-astra@high | claude-opus-5-6@xhigh | gemini-4-neon@xhigh",
+    "claude-fable-5-2@high",
 ]
 
 [ladders.experiment]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-helium@xhigh",
-    "claude-sonnet-5-5@xhigh | gemini-4-neon@medium",
+    "gpt-6.2-sol@medium | gemini-helium@xhigh | claude-opus-5-6@low",
+    "gemini-4-neon@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high | gpt-6.2-sol@high | claude-opus-5-5@xhigh",
+    "gemini-4-neon@high | gpt-6.2-sol@high | claude-opus-5-6@high",
 ]
 rung3 = [
-    "gpt-6.3-astra@high | claude-fable-5-2@high",
+    "gpt-6.3-astra@high | claude-fable-5-2@high | claude-opus-5-6@max",
     "gemini-4-neon@xhigh",
 ]
 
 [ladders.view]
 rung1 = [
-    "gpt-6.1-terra@medium",
-    "claude-sonnet-5-5@high | gemini-helium@medium",
+    "gpt-6.1-terra@medium | claude-sonnet-5-6@high",
+    "gemini-helium@medium",
 ]
 rung2 = [
-    "claude-opus-5-5@high | gemini-4-neon@high",
+    "claude-opus-5-6@high | gemini-4-neon@high",
     "gemini-4-carbon@high | gpt-6.1-terra@high",
 ]
 rung3 = [
-    "claude-fable-5-2@high | gpt-6.3-astra@high",
-    "gemini-4-neon@xhigh | claude-opus-5-5@max",
+    "claude-fable-5-2@high | gpt-6.3-astra@high | claude-opus-5-6@max",
+    "gemini-4-neon@xhigh",
     "gemini-4-carbon@high",
 ]
 
 [ladders.review]
 rung1 = [
-    "gpt-6.2-sol@medium | gemini-helium@high | claude-opus-5-5@medium",
+    "gpt-6.2-sol@medium | gemini-helium@high | claude-opus-5-6@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high | claude-opus-5-5@xhigh | gpt-6.3-astra@medium",
-    "gpt-6.2-sol@high | claude-sonnet-5-5@max",
+    "gemini-4-neon@high | claude-opus-5-6@high | gpt-6.3-astra@medium",
+    "gpt-6.2-sol@high | claude-sonnet-5-6@xhigh",
 ]
 rung3 = [
-    "gemini-4-neon@xhigh | gpt-6.3-astra@high | claude-fable-5-2@high",
-    "claude-opus-5-5@max",
+    "gemini-4-neon@xhigh | gpt-6.3-astra@high | claude-fable-5-2@high | claude-opus-5-6@xhigh",
 ]
 
 [ladders.design]
 rung1 = [
-    "gpt-6.2-sol@high | gemini-4-neon@medium",
-    "claude-opus-5-5@medium",
+    "gpt-6.2-sol@high | gemini-4-neon@medium | claude-opus-5-6@medium",
 ]
 rung2 = [
-    "gemini-4-neon@high | claude-opus-5-5@xhigh | gpt-6.3-astra@medium",
+    "gemini-4-neon@high | claude-opus-5-6@high | gpt-6.3-astra@medium",
     "claude-fable-5-2@medium",
 ]
 rung3 = [
-    "gpt-6.3-astra@xhigh | claude-fable-5-2@xhigh | gemini-4-neon@xhigh",
-    "claude-opus-5-5@max",
+    "gpt-6.3-astra@xhigh | claude-fable-5-2@xhigh | gemini-4-neon@xhigh | claude-opus-5-6@xhigh",
 ]

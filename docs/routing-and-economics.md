@@ -28,7 +28,7 @@ Instead of forcing high-stakes tasks to start cheap and wait for failure, `ltg_d
 - `start_rung = min(level, 3)`
 - `effort_steps = max(0, level - 3)` (advances within the selected model's `allowed_efforts`, capped at its ceiling)
 
-Thus `stakes = "critical"` on `attempt = 0` starts at **Rung 3's configured base effort** (`xhigh` for `design` and `strategy` driver; `high` for execution ladders such as `edit`, `experiment`, `run`, `view`, and `review` peers), and escalates one effort step per confirmed gate failure (`attempt >= 1`).
+Thus `stakes = "critical"` on `attempt = 0` starts at **Rung 3's configured base effort** for the selected peer. Design starts at `xhigh`. Opus 5.6 starts at `high` for run, `xhigh` for edit and review, and `max` for experiment and view. Each confirmed gate failure advances one effort step, up to the allowed ceiling.
 
 ## 3. Within-Rung Selection & Specialty Tags
 
@@ -53,11 +53,11 @@ Cost tier is governed by **which rung** a model sits in, not by sorting cheapest
 
 The optional top-level `[driver]` uses the same provider, context and live effort checks as workers, but never applies quota brakes (`tight`, `reserve`, or `empty`); worker-side braking preserves remaining quota for the driver. It requires a confirmed live model ID, even on a partial list. Worker rotation cannot churn the driver. Omitting the section leaves the current driver in place.
 
-| Wake input | Main work | First choice | Other pools in order |
+| Wake input | Main work | First choice | Fallback models in order |
 | --- | --- | --- | --- |
-| `routine` | Report known results, reconcile queues | Neon medium | Astra 6.3 medium, Fable 5.2 medium, Opus 5.5 medium |
-| `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Neon high | Astra 6.3 high, Fable 5.2 high, Opus 5.5 high |
-| `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Neon xhigh | Astra 6.3 xhigh, Fable 5.2 xhigh, Opus 5.5 xhigh |
+| `routine` | Report known results, reconcile queues | Neon medium | Opus 5.6, Astra 6.3, Fable 5.2, Sonnet 5.6 at medium |
+| `standard` (default) | Maintain the goal, prioritize, delegate, check evidence and recover | Neon high | Opus 5.6, Astra 6.3, Fable 5.2, Sonnet 5.6 at high |
+| `strategy` | Choose milestones, change direction, settle a difficult tradeoff | Neon xhigh | Opus 5.6, Astra 6.3, Fable 5.2, Sonnet 5.6 at xhigh |
 
 If Neon is absent, use the next eligible provider. Astra 6.2 shares its price and quota pool and is excluded from routing, including overrides. A stagnation flag also selects strategy; open workers alone do not override the driver's requested `driver_mode`. Quota profiles support [automatic refresh](operations.md). Manual inputs come from `ltg quota set`, `ltg quota exhaust`, or `ltg_settle(action="quota")` (pass `status="exhausted"` without `reset_at` when a host reports exhaustion without a reset timestamp). Missing readings set `quota_stale` and do not imply measured capacity.
 
@@ -79,7 +79,21 @@ Use `ltg models refresh --cwd <repo> --host t3` with the host's capabilities on 
 
 ## 6. Calibration evidence
 
-The [December 22, 2026 comparison](driver-benchmarks.md#helium-recalibration-2026-12-22) keeps the ordered driver above. The bundled catalog uses these Helium placements. Automatic escalation stops before `persistent`, which requires an explicit override and reason.
+The [Claude 5.6 comparison](driver-benchmarks.md#claude-56-recalibration-2026-12-22) keeps Neon first for automation, lower hallucination rates and cost. Opus 5.6 moves to second for terminal recovery, judgment and planning. Sonnet 5.6 is the last driver fallback. The worker settings below use the same `claude-weekly` pool for both. Parentheses mark secondary groups.
+
+| Worker | R1 | R2 | R3 |
+| --- | --- | --- | --- |
+| Read | — | Opus medium | Opus high |
+| Run | Sonnet medium | Opus medium (Sonnet high) | Opus high (Sonnet xhigh) |
+| Edit | Sonnet medium | Opus medium (Sonnet high) | Opus xhigh |
+| Experiment | Opus low | Opus high | Opus max |
+| View | Sonnet high | Opus high | Opus max |
+| Review | Opus medium | Opus high (Sonnet xhigh) | Opus xhigh |
+| Design | Opus medium | Opus high | Opus xhigh |
+
+The router favors both models for computer use and visual work through `cua` and `vision`. Opus also carries `science`. They accept up to 750,000 estimated tokens under the 75% check, subject to smaller host or observed limits. Fable 5.2 also draws on `claude-fable-weekly` and stays in R3 `g0` for experiment, view, review and design. Both 5.5 predecessors and their Antigravity mirrors are ignored, including for overrides. Customized catalogs retain their existing IDs and routing until manually updated. Anthropic may independently redirect some requests to an earlier model.
+
+The [Helium comparison](driver-benchmarks.md#helium-recalibration-2026-12-22) established these Gemini placements. Automatic escalation stops before `persistent`, which requires an explicit override and reason.
 
 | Effort | Worker routes | Cost proxy |
 | --- | --- | ---: |
@@ -87,7 +101,7 @@ The [December 22, 2026 comparison](driver-benchmarks.md#helium-recalibration-202
 | `high` | Run R2 and review R1 in `g0` | 0.59625 |
 | `xhigh` | Edit R1 and experiment R1 in `g0` | 0.89625 |
 
-For experiment R1, Sol medium and Helium xhigh are the primary peers. Sonnet xhigh and Neon medium are the secondary peers. The higher Helium effort closes the gap on repository edits and scientific execution. Review stays at high for its balance of bug fixes, non-hallucination and cost. The `security` and `video` tags are soft preferences subject to the filters in §3.
+For experiment R1, Sol medium, Helium xhigh and Opus 5.6 low are the primary peers. Neon medium is secondary. The higher Helium effort closes the gap on repository edits and scientific execution. Review stays at high for its balance of bug fixes, non-hallucination and cost. The `security` and `video` tags are soft preferences subject to the filters in §3.
 
 Antigravity `gemini-helium` draws on the weekly pool. OpenCode `google-ai-plan/gemini-helium` draws on the monthly pool and also offers `minimal`. Both count as Google for exclusions. Both Hydrogen IDs are ignored, including for overrides. For a customized catalog, merge the new endpoint, efforts and ladder changes manually if desired. No Hydrogen request is rewritten.
 

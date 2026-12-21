@@ -1624,22 +1624,22 @@ mod tests {
         assert_eq!(d_rev.model, "gemini-4-neon");
         assert_eq!(d_rev.effort_value, "high");
 
-        // View R2 with need=vision promotes gemini-4-carbon (verified MMMU-Pro 89.2%).
+        // View R2 prefers the primary vision specialist over the secondary one.
         let mut view_vis = base_req("view");
         view_vis.stakes = Stakes::High;
         view_vis.stakes_reason = Some("pixel-accurate visual check".into());
         view_vis.need = Some("vision".into());
         let d_vis = select_route(DEFAULT_MODELS_TOML, &view_vis, None, &quotas, &HashMap::new(), now).unwrap();
-        assert_eq!(d_vis.model, "gemini-4-carbon");
+        assert_eq!(d_vis.model, "claude-opus-5-6");
 
-        // View R1 with need=cua picks claude-sonnet-5-5; need=video picks gemini-helium.
+        // View R1 with need=cua picks claude-sonnet-5-6; need=video picks gemini-helium.
         let mut vis_cua = base_req("view");
         vis_cua.need = Some("cua".into());
         assert_eq!(
             select_route(DEFAULT_MODELS_TOML, &vis_cua, None, &quotas, &HashMap::new(), now)
                 .unwrap()
                 .model,
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-6"
         );
         let mut vis_vid = base_req("view");
         vis_vid.need = Some("video".into());
@@ -1811,6 +1811,7 @@ mod tests {
                 {
                     "providerInstanceId": "claudeAgent", "canRunChildTask": true,
                     "models": [
+                        {"id": "claude-opus-5-6"}, {"id": "claude-sonnet-5-6"},
                         {"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}, {"id": "claude-fable-5-2"},
                         {"id": "claude-haiku-5-5"}, {"id": "claude-fable-5-1"}, {"id": "claude-fable-5"},
                         {"id": "claude-opus-5"}, {"id": "claude-opus-4-8"}, {"id": "claude-opus-4-7"},
@@ -1848,6 +1849,14 @@ mod tests {
         });
         assert!(detect_new_models(DEFAULT_MODELS_TOML, &caps).is_empty());
         assert!(detect_removed_models(DEFAULT_MODELS_TOML, &caps).is_empty());
+        for id in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            let mut req = base_req("edit");
+            req.override_model = Some(id.into());
+            req.override_reason = Some("check retired Claude ID".into());
+            let err = select_route(DEFAULT_MODELS_TOML, &req, Some(&caps), &[], &HashMap::new(), 0)
+                .unwrap_err();
+            assert_eq!(err.code, "unknown_model");
+        }
     }
 
     #[test]
@@ -1891,6 +1900,21 @@ mod tests {
         let d_fallback =
             select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &no_gemini, &spent, now).unwrap();
         assert_eq!(d_fallback.model, "gpt-6.3-astra");
+        let with_opus = json!({"providers":[
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-opus-5-6","claude-fable-5-2","claude-sonnet-5-6"]}
+        ]});
+        for (stakes, effort) in [
+            (Stakes::Routine, "medium"),
+            (Stakes::High, "high"),
+            (Stakes::Critical, "xhigh"),
+        ] {
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 750_000, &with_opus, &[], now).unwrap();
+            assert_eq!(d.model, "claude-opus-5-6");
+            assert_eq!(d.options_json, json!({"effort": effort}));
+        }
+        let larger = select_driver(DEFAULT_MODELS_TOML, Stakes::High, 750_001, &with_opus, &[], now).unwrap();
+        assert_eq!(larger.model, "gpt-6.3-astra");
         let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
             "models":[{"id":"gpt-6.3-astra", "efforts":["medium"]}]}]});
         let d = select_driver(
@@ -2131,7 +2155,7 @@ mod tests {
         let now = 1_800_000_000;
         let full_week = now + 7 * 86_400; // rem_time_pct = 100.0 -> margin == remaining_pct - 100.0
 
-        // In design R3 g0 (gpt-6.3-astra | claude-fable-5-2 | gemini-4-neon), claude has margin
+        // In design R3 g0, both Claude peers have margin
         // 0.0% (bucket 0) while codex and gemini have -3.0% (bucket +2). Claude wins even with higher uses.
         let skewed_quotas = vec![
             make_quota("codex-weekly", 97.0, full_week, now),
@@ -2143,6 +2167,7 @@ mod tests {
         req.stakes = Stakes::Critical;
         let mut uses = HashMap::new();
         uses.insert("claude-fable-5-2".to_string(), 5);
+        uses.insert("claude-opus-5-6".to_string(), 6);
         let d = select_route(DEFAULT_MODELS_TOML, &req, None, &skewed_quotas, &uses, now).unwrap();
         assert_eq!(d.model, "claude-fable-5-2");
 
@@ -2164,46 +2189,46 @@ mod tests {
         let now = 1_800_000_000;
         let half_week = now + 302_400; // rem_time_pct = 50.0 -> margin = remaining_pct - 50.0
 
-        // codex m = -3.0% (< 0%, Ok), gemini m = -2.0% (< 0%, Ok), claude m = +10.0% (>= 0%, gap >= 5%).
+        // codex m = -3.0% (< 0%, Ok), claude m = -2.0% (< 0%, Ok), gemini m = +10.0% (>= 0%, gap >= 5%).
         let surplus_quotas = vec![
             make_quota("codex-weekly", 47.0, half_week, now),
-            make_quota("gemini-weekly", 48.0, half_week, now),
-            make_quota("claude-weekly", 60.0, half_week, now),
+            make_quota("gemini-weekly", 60.0, half_week, now),
+            make_quota("claude-weekly", 48.0, half_week, now),
             make_quota("claude-fable-weekly", 60.0, half_week, now),
             make_quota("google-ai-plan-monthly", 48.0, now + 1_296_000, now),
         ];
 
-        // experiment R1 (routine): g0=(gpt-6.2-sol | gemini-helium, max m=-2.0% < 0%) soft-spills
-        // to g1 claude-sonnet-5-5 (m=+10.0%, gap=12.0% >= 5.0%).
-        let d_exp = select_route(
+        // view R1 (routine): g0=(gpt-6.1-terra | claude-sonnet-5-6, max m=-2.0% < 0%) soft-spills
+        // to g1 gemini-helium (m=+10.0%, gap=12.0% >= 5.0%).
+        let d_view = select_route(
             DEFAULT_MODELS_TOML,
-            &base_req("experiment"),
+            &base_req("view"),
             None,
             &surplus_quotas,
             &HashMap::new(),
             now,
         )
         .unwrap();
-        assert_eq!(d_exp.model, "claude-sonnet-5-5");
-        assert!(d_exp.rationale.contains("g1->g0"), "rationale={}", d_exp.rationale);
+        assert_eq!(d_view.model, "gemini-helium");
+        assert!(d_view.rationale.contains("g1->g0"), "rationale={}", d_view.rationale);
 
         // If g0 is at or above pace (m >= 0.0%), g0 stays primary even if g1 has much higher margin.
         let on_pace_quotas = vec![
             make_quota("codex-weekly", 51.0, half_week, now),  // m = +1.0%
-            make_quota("gemini-weekly", 51.0, half_week, now), // m = +1.0%
-            make_quota("claude-weekly", 90.0, half_week, now), // m = +40.0%
+            make_quota("claude-weekly", 51.0, half_week, now), // m = +1.0%
+            make_quota("gemini-weekly", 90.0, half_week, now), // m = +40.0%
             make_quota("claude-fable-weekly", 90.0, half_week, now),
         ];
         let d_keep = select_route(
             DEFAULT_MODELS_TOML,
-            &base_req("experiment"),
+            &base_req("view"),
             None,
             &on_pace_quotas,
             &HashMap::new(),
             now,
         )
         .unwrap();
-        assert_eq!(d_keep.model, "gpt-6.2-sol");
+        assert_eq!(d_keep.model, "gpt-6.1-terra");
 
         // g2 (last-resort) must NOT be soft-promoted ahead of g0/g1 even when g2 has large surplus.
         let gemini_surplus = vec![
@@ -2229,7 +2254,7 @@ mod tests {
         .unwrap();
         assert_eq!(d_g2.model, "gpt-6-luna");
 
-        // experiment R3 (critical): g0=(gpt-6.3-astra | claude-fable-5-2, max m=-3%) must NOT
+        // experiment R3 (critical): g0=(Astra | Fable | Opus, max m=-3%) must NOT
         // soft-spill to g1 gemini-4-neon (m=+30%) because critical stakes never soft-spill.
         let mut crit_exp = base_req("experiment");
         crit_exp.stakes = Stakes::Critical;
@@ -2244,18 +2269,22 @@ mod tests {
         .unwrap();
         assert_eq!(d_crit.model, "gpt-6.3-astra");
 
-        // driver must NOT soft-spill from g0 (gemini-4-neon) to g2 (claude-fable-5-2).
+        // driver must NOT soft-spill from g0 (gemini-4-neon) to g1 (claude-opus-5-6).
         let caps = json!({"providers":[
             {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
-            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2", "claude-opus-5-5"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2", "claude-opus-5-6"]},
             {"providerInstanceId":"antigravity","models":["gemini-4-neon"]}
         ]});
+        let driver_quotas = [
+            make_quota("gemini-weekly", 48.0, half_week, now),
+            make_quota("claude-weekly", 60.0, half_week, now),
+        ];
         let d_drv = select_driver(
             DEFAULT_MODELS_TOML,
-            Stakes::High,
+            Stakes::Routine,
             2_000,
             &caps,
-            &surplus_quotas,
+            &driver_quotas,
             now,
         )
         .unwrap();
@@ -2287,7 +2316,8 @@ mod tests {
             now,
         )
         .unwrap();
-        assert_eq!(d_edit.model, "claude-sonnet-5-5");
+        assert_eq!(d_edit.model, "claude-sonnet-5-6");
+        assert_eq!(d_edit.effort_value, "medium");
 
         // Excluding anthropic: Codex (-2.2%, Ok) beats Gemini (-5.2%, Tight) even with higher uses_24h.
         let mut edit_no_claude = base_req("edit");
@@ -2378,7 +2408,7 @@ mod tests {
         );
 
         // 4. High and Critical tasks do NOT evade g0 or need-matched specialists to g1 when g0 is Tight.
-        // experiment R3 (critical): g0 = (gpt-6.3-astra | claude-fable-5-2), g1 = gemini-4-neon.
+        // experiment R3 (critical): g0 = (Astra | Fable | Opus), g1 = gemini-4-neon.
         let half_week = now + 302_400;
         let g0_tight_g1_ok = vec![
             make_quota("codex-weekly", 40.0, half_week, now),       // m = -10% (Tight)
@@ -2400,7 +2430,7 @@ mod tests {
         assert_eq!(d_crit_exp.model, "gpt-6.3-astra");
         assert!(d_crit_exp.rationale.contains("tight"), "rationale={}", d_crit_exp.rationale);
 
-        // read R2 (high): g0 = (gemini-helium | claude-opus-5-5), g1 = gpt-6.1-terra.
+        // read R2 (high): g0 = (gemini-helium | claude-opus-5-6), g1 = gpt-6.1-terra.
         // Even when both g0 peers are Tight and g1 is Ok, High keeps g0 instead of evading to g1.
         let read_r2_g0_tight = vec![
             make_quota("gemini-weekly", 40.0, half_week, now),      // m = -10% (Tight)
@@ -2421,7 +2451,7 @@ mod tests {
         assert_eq!(d_high_read.model, "gemini-helium");
         assert!(d_high_read.rationale.contains("tight"), "rationale={}", d_high_read.rationale);
 
-        // High still prefers an Ok peer inside the same g0 peer group (edit R2: neon | sonnet | astra),
+        // High still prefers an Ok peer inside the same g0 peer group (edit R2: neon | opus | astra),
         // and still enforces Reserve (<= 5%) blocking.
         let mut high_edit = base_req("edit");
         high_edit.stakes = Stakes::High;
@@ -2449,14 +2479,17 @@ mod tests {
             "quota_exhausted"
         );
 
-        // High also keeps need-matched specialist (view R2 need=vision -> gemini-4-carbon) when Tight.
+        // With Opus unavailable, high keeps the secondary vision specialist even when Tight.
         let mut high_view_vis = base_req("view");
         high_view_vis.stakes = Stakes::High;
         high_view_vis.need = Some("vision".into());
         let d_high_vis = select_route(
             DEFAULT_MODELS_TOML,
             &high_view_vis,
-            None,
+            Some(&json!({"providers":[
+                {"providerInstanceId":"antigravity","models":["gemini-4-carbon","gemini-4-neon"]},
+                {"providerInstanceId":"codex","models":["gpt-6.1-terra"]}
+            ]})),
             &read_r2_g0_tight,
             &HashMap::new(),
             now,
@@ -2464,7 +2497,7 @@ mod tests {
         .unwrap();
         assert_eq!(d_high_vis.model, "gemini-4-carbon");
 
-        // Within the same g0 peer group (design R3: astra | fable | neon), Critical still prefers
+        // Within the same g0 peer group (design R3: astra | fable | neon | opus), Critical still prefers
         // an Ok peer over Tight peers without leaving g0.
         let mut crit_design = base_req("design");
         crit_design.stakes = Stakes::Critical;
