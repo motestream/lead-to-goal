@@ -137,7 +137,7 @@ fn tools_list_schema() -> Value {
         tool("ltg_wake", "Load state, refresh models and route the next main turn. Follow driver.action and strategy at a safe boundary.", &[], &[
             ("driver_mode",json!({"enum":["routine","standard","strategy"],"default":"standard","description":"Workload tier for the next main turn: routine = mechanical queue/receipt reconciliation, waiting, or reporting where deep reasoning is unnecessary; standard (default) = day-to-day coordination, delegation, evidence checks, and recovery; strategy = choosing milestones, changing direction, or settling hard tradeoffs where top-tier judgment quality sets the ceiling."})),
             ("contract_hash",string()),("current_model",string()),("current_effort",string()),("driver_pinned",boolean()),
-            ("thread_id",string()),("mode",string()),("new_epoch",boolean()),("host",json!({"enum":["t3","orca"]})),("capabilities_json",json!({"type":["object","string"]}))]),
+            ("thread_id",string()),("mode",string()),("new_epoch",boolean()),("host",json!({"enum":["t3","orca"]})),("capabilities_json",json!({"type":["object","string"],"description":"T3: omit. Call orchestrator_capabilities without search, then wake with thread_id; ltg reads the recorded result. Pass it unchanged only if wake still asks for a refresh."}))]),
         tool("ltg_dispatch", "Reserve a worker and select its model and effort from kind, stakes, and retry attempt.", &["epoch","generation","kind","title","objective"], &[
             ("epoch",integer()),("generation",integer()),("kind",json!({"enum":["read","run","edit","experiment","view","review","design"]})),
             ("title",string()),("objective",string()),
@@ -647,7 +647,7 @@ fn driver_plan(
     } else {
         let refresh = match host {
             orca::HostKind::T3 => {
-                "Refresh with orchestrator_capabilities and pass capabilities_json to ltg_wake before switching or dispatching."
+                "Call orchestrator_capabilities without search, then ltg_wake with thread_id before switching or dispatching. ltg reads the recorded result; do not retype it. Pass capabilities_json only if this repeats."
             }
             orca::HostKind::Orca => "Check Orca connectivity and retry wake before switching.",
         };
@@ -756,7 +756,18 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     };
     let caps_key = format!("capabilities_{}", host.as_str());
     let mut refreshed = false;
-    if let Some(caps) = args.get("capabilities_json").filter(|v| !v.is_null()) {
+    let copied = args.get("capabilities_json").filter(|v| !v.is_null());
+    let recorded = (host == orca::HostKind::T3)
+        .then(|| trace::recorded_t3_capabilities(common::default_t3_state_db().as_deref(), args["thread_id"].as_str()))
+        .flatten()
+        // Fall back to a copy when T3 stopped recording, so a refresh can always complete.
+        .filter(|(_, at)| copied.is_none() || common::unix_now_secs().saturating_sub(*at) < catalog::FRESH_SECS);
+    if let Some((caps, at)) = recorded {
+        // Keep the original observation time: rewaking must not renew an old inventory.
+        if at > catalog::observed_at(conn, host)? {
+            catalog::record_at(conn, host, &stamp, &caps, at)?;
+        }
+    } else if let Some(caps) = copied {
         let parsed = caps.as_str().map(serde_json::from_str::<Value>).transpose().map_err(|e| {
             LtgError::new(
                 "invalid_arguments",

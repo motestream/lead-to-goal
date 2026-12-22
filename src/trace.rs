@@ -1,4 +1,4 @@
-use crate::common::{LtgResult, is_valid_id, utc_now_iso};
+use crate::common::{LtgResult, is_valid_id, parse_iso_to_epoch_secs, utc_now_iso};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -325,6 +325,53 @@ pub fn ingest_t3_trace(
     tx.commit()?;
     report.attempts_updated = updated.len();
     Ok(report)
+}
+
+/// The latest unfiltered `orchestrator_capabilities` result T3 recorded in this thread, with the
+/// time T3 returned it. Drivers retype several kilobytes into `capabilities_json` and corrupt
+/// model ids, so the host's own record outranks their copy.
+pub fn recorded_t3_capabilities(t3_db: Option<&Path>, thread: Option<&str>) -> Option<(Value, u64)> {
+    let db = Connection::open_with_flags(
+        t3_db?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    db.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT updated_at, payload_json FROM {ITEMS} WHERE thread_id=?1 AND type='dynamic_tool'
+             AND status='completed' AND payload_json LIKE '%orchestrator_capabilities%'
+             ORDER BY ordinal DESC"
+        ))
+        .ok()?;
+    let mut rows = stmt.query([thread?]).ok()?;
+    while let Ok(Some(row)) = rows.next() {
+        let (Ok(at), Ok(raw)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else { continue };
+        let Ok(item) = serde_json::from_str::<Value>(&raw) else { continue };
+        // A search result or another machine's list is not this host's inventory.
+        if !item["toolName"].as_str().is_some_and(|n| n.ends_with("orchestrator_capabilities"))
+            || ["search", "environmentId"].iter().any(|k| item["input"][k].as_str().is_some_and(|v| !v.is_empty()))
+        {
+            continue;
+        }
+        if let (Some(caps), Some(at)) = (provider_list(&item["output"]), parse_iso_to_epoch_secs(&at)) {
+            return Some((caps, at));
+        }
+    }
+    None
+}
+
+/// Unwrap the result shapes of the different providers: an object, JSON text or MCP content.
+fn provider_list(output: &Value) -> Option<Value> {
+    match output {
+        Value::String(text) => provider_list(&serde_json::from_str(text).ok()?),
+        Value::Array(parts) => parts.iter().find_map(provider_list),
+        Value::Object(map) if map.get("providers").is_some_and(Value::is_array) => Some(output.clone()),
+        Value::Object(map) => ["structuredContent", "content", "text", "result"]
+            .iter()
+            .find_map(|k| provider_list(map.get(*k)?)),
+        _ => None,
+    }
 }
 
 pub fn percent_encode_sqlite_ro_uri(path: &Path) -> String {
@@ -771,6 +818,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.temp);
         }
+    }
+
+    #[test]
+    fn reads_the_capabilities_t3_recorded_instead_of_a_search_or_a_copy() {
+        let fx = Fixture::new();
+        let db = fx.open_fixture_source();
+        db.execute_batch("ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN ordinal INTEGER;").unwrap();
+        let read = || recorded_t3_capabilities(Some(&fx.path), Some("driver"));
+        let add = |n: i64, thread: &str, tool: &str, input: Value, output: Value| {
+            let payload = serde_json::json!({"toolName":tool,"input":input,"output":output}).to_string();
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1,?2,'dynamic_tool','completed',?3,?4,?1)",
+                params![n, thread, format!("2026-12-22T03:08:{n:02}.462Z"), payload],
+            ).unwrap();
+        };
+        let list = |id: &str| serde_json::json!({"providers":[{"providerInstanceId":"codex","models":[{"id":id}]}]});
+        let none = || serde_json::json!({});
+        assert!(read().is_none());
+        // Providers store an object, JSON text or wrapped content.
+        add(1, "driver", "t3-code.orchestrator_capabilities", none(), list("object"));
+        assert_eq!(read().unwrap().0, list("object"));
+        add(2, "driver", "mcp__t3-code__orchestrator_capabilities", none(), serde_json::json!({"content":list("wrapped").to_string()}));
+        assert_eq!(read().unwrap().0, list("wrapped"));
+        add(3, "driver", "t3-code.orchestrator_capabilities", serde_json::json!({"refresh":true}), Value::String(list("gpt-6-luna").to_string()));
+        // Searches, other hosts, other threads, wakes and broken output are not this inventory.
+        add(4, "driver", "t3-code.orchestrator_capabilities", serde_json::json!({"search":"luna"}), list("search"));
+        add(5, "driver", "t3-code.orchestrator_capabilities", serde_json::json!({"environmentId":"vps"}), list("remote"));
+        add(6, "other", "t3-code.orchestrator_capabilities", none(), list("other"));
+        add(7, "driver", "ltg.ltg_wake", serde_json::json!({"capabilities_json":list("gpt-6.1-luna"),"note":"orchestrator_capabilities"}), list("wake"));
+        add(8, "driver", "t3-code.orchestrator_capabilities", none(), Value::String("{".into()));
+        assert_eq!(read(), Some((list("gpt-6-luna"), parse_iso_to_epoch_secs("2026-12-22T03:08:03Z").unwrap())));
     }
 
     #[test]

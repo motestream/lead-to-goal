@@ -1346,3 +1346,32 @@ fn strategy_bridge_and_native_wake_share_one_driver_and_reservation() {
     assert_eq!(status["strategy"]["bridge"],true);
     assert_eq!(status["epoch"],main["epoch"]);
 }
+
+#[test]
+fn wake_reads_the_model_list_t3_recorded_instead_of_the_drivers_copy() {
+    let s = Scenario::new();
+    let list = |codex: &str| json!({"providers":[{"providerInstanceId":"codex","omittedModels":5,"models":[{"id":"gpt-6.3-astra"},{"id":codex}]}]});
+    // What a Gemini driver did on 2026-12-22: T3 answered gpt-6-luna, the wake said gpt-6.1-luna.
+    let typo = json!({"host":"t3","thread_id":"driver","capabilities_json":list("gpt-6.1-luna")});
+    let db = rusqlite::Connection::open(s.home.join("no-statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT,thread_id TEXT,ordinal INTEGER,type TEXT,status TEXT,updated_at TEXT,payload_json TEXT);").unwrap();
+    let answer = |age: &str| {
+        db.execute("DELETE FROM orchestration_v2_projection_turn_items", []).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES('i','driver',1,'dynamic_tool','completed',strftime('%Y-%m-%dT%H:%M:%SZ','now',?1),?2)",
+            rusqlite::params![age, json!({"toolName":"t3-code.orchestrator_capabilities","input":{},"output":list("gpt-6-luna").to_string()}).to_string()],
+        ).unwrap();
+    };
+    answer("-20 seconds");
+    let woke = tool_json(&s.call("ltg_wake", typo.clone()));
+    assert_eq!(woke["new_models"], json!([]), "{woke}");
+    assert_eq!(woke["refresh_capabilities"], false, "{woke}");
+    let issues = fs::read_to_string(s.home.join("logs").join("harness_issues.jsonl")).unwrap_or_default();
+    assert!(!issues.contains("gpt-6.1-luna"), "{issues}");
+    // The driver no longer has to pass the list at all, and malformed copies do not matter.
+    tool_json(&s.call("ltg_wake", json!({"host":"t3","thread_id":"driver","capabilities_json":"{"})));
+    // Once T3's record has expired, a copy is accepted so that a refresh can complete.
+    answer("-40 minutes");
+    let woke = tool_json(&s.call("ltg_wake", typo));
+    assert_eq!(woke["new_models"], json!(["codex/gpt-6.1-luna"]), "{woke}");
+}

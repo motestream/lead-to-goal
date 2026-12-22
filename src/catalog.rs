@@ -12,6 +12,9 @@ use std::{fs, path::Path};
 
 const V2_DEFAULT: &str = "60dfd207df74b1f1615db170c365e9e6dba651130fb7b5b145d0a6edf9abe607";
 
+/// How long an observed host inventory stays usable.
+pub const FRESH_SECS: u64 = 1800;
+
 pub fn revision(raw: &str) -> String {
     common::sha256_hex(raw.replace("\r\n", "\n").as_bytes())
 }
@@ -58,6 +61,16 @@ pub fn stamp(host: HostKind, catalog: &str) -> Value {
 }
 
 pub fn record(conn: &Connection, host: HostKind, stamp: &Value, caps: &Value) -> LtgResult<()> {
+    record_at(conn, host, stamp, caps, common::unix_now_secs())
+}
+
+/// When the stored inventory was observed, or 0.
+pub fn observed_at(conn: &Connection, host: HostKind) -> LtgResult<u64> {
+    let last = db::get_meta(conn, &format!("observed_{}", host.as_str()))?.unwrap_or_default();
+    Ok(last["at"].as_u64().unwrap_or_default())
+}
+
+pub fn record_at(conn: &Connection, host: HostKind, stamp: &Value, caps: &Value, at: u64) -> LtgResult<()> {
     if !caps["providers"].is_array() && !caps["result"]["providers"].is_array() && !caps.is_array()
     {
         return Err(common::LtgError::new(
@@ -71,7 +84,7 @@ pub fn record(conn: &Connection, host: HostKind, stamp: &Value, caps: &Value) ->
     db::set_meta(
         conn,
         &format!("observed_{}", host.as_str()),
-        &json!({"stamp":stamp,"at":common::unix_now_secs()}),
+        &json!({"stamp":stamp,"at":at}),
     )
 }
 
@@ -79,7 +92,7 @@ pub fn refresh_due(conn: &Connection, host: HostKind, stamp: &Value) -> LtgResul
     let last = db::get_meta(conn, &format!("observed_{}", host.as_str()))?.unwrap_or_default();
     let now = common::unix_now_secs();
     let at = last["at"].as_u64().unwrap_or_default();
-    Ok(&last["stamp"] != stamp || at > now || now - at >= 1800)
+    Ok(&last["stamp"] != stamp || at > now || now - at >= FRESH_SECS)
 }
 
 fn changed(home: &Path, host: &str, fingerprint: &str, detail: Value) -> LtgResult<bool> {
