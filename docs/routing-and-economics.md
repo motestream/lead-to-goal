@@ -49,6 +49,25 @@ Cost tier is governed by **which rung** a model sits in, not by sorting cheapest
    - **Within-group margin balance (equal peers `a@eff | b@eff`):** Among `ok`/`tight` candidates in the same group, `pace_margin` (clamped to `[-100%, +50%]`) is quantized into `2%`-wide buckets (`margin_rank = -floor(margin / 2.0)`), so pools with more pace margin are selected first across all repositories. Within the same 2% bucket (or when quotas are unknown/equal), peers rotate cleanly via `uses_24h`.
    - **`g0 -> g1` surplus soft-spill (`routine` workers only):** For worker dispatches (`role != "driver"`) with `stakes == "routine"`, if the best `ok` `need`-matched `g0` candidate is consuming ahead of pace (`margin < 0%`) while an `ok` `need`-matched `g1` candidate has surplus (`margin >= 0%` and `margin - g0.margin >= 5%`), that `g1` candidate is promoted to `effective_group_index = 0` so idle weekly pools absorb load before `g0` hits `tight`. `g2` (last-resort fallback), `high`/`critical` dispatches, and `driver` selection are never soft-spilled.
 
+### Spending one subscription first
+
+When one subscription should be used up by a date, for example before a usage reset expires, prefer its pool:
+
+```powershell
+ltg quota prefer claude-weekly --until 2026-12-25   # through the end of that local day
+ltg quota prefer                                    # show the current preference
+ltg quota prefer --clear                            # end it early
+```
+
+The setting applies to every project on this machine, from the next dispatch and the next wake, and ends by itself. It is stored in `%LOCALAPPDATA%\ltg\quota\prefer.json`; `models.toml` stays unchanged. `--until` also takes a local time or a duration such as `3d`. A new preference replaces the old one. Sessions running ltg older than 2.7 ignore it until they reconnect.
+
+- **Workers:** within the rung, models that draw on the pool go first, even when the pool is over pace or its reading is stale. This covers `g0`, plus `g1` for `routine` work. `g2` never leads. Hard filters and `need` still come first, so a review of Claude's work goes to another vendor.
+- **Driver:** wakes recommend the first listed driver model that draws on the pool. `driver_pinned=true` still wins, and open work still defers the change.
+- **Reserve:** at 5% remaining or less the preference pauses and normal routing takes over. It resumes when a fresh reading is above 5%.
+- **Unaffected:** explicit `override_model` requests and [strategy consultations](strategy.md), which name their own models.
+
+The rationale of an affected route includes `preferred`, and `ltg_wake` and `ltg_status` show the preference on the `QUOTA` line.
+
 ## 4. Main session and decision ownership
 
 The optional top-level `[driver]` uses the same provider, context and live effort checks as workers, but never applies quota brakes (`tight`, `reserve`, or `empty`); worker-side braking preserves remaining quota for the driver. It requires a confirmed live model ID, even on a partial list. Worker rotation cannot churn the driver. Omitting the section leaves the current driver in place.

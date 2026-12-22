@@ -996,6 +996,38 @@ fn wake_malformed_capabilities_json_is_invalid_arguments_not_harness_error() {
 }
 
 #[test]
+fn quota_preference_steers_driver_and_workers_until_cleared() {
+    let s = Scenario::new();
+    let wake = |s: &Scenario| {
+        tool_json(&s.call("ltg_wake", json!({"host":"t3","capabilities_json":{"providers":[
+            {"providerInstanceId":"antigravity","models":["gemini-4-neon","gemini-helium"]},
+            {"providerInstanceId":"codex","models":["gpt-6.2-sol"]},
+            {"providerInstanceId":"claudeAgent","models":["claude-opus-5-6","claude-sonnet-5-6"]}
+        ]}})))
+    };
+    let dispatch = |s: &Scenario, title: &str| {
+        s.call("ltg_dispatch", json!({"kind":"edit","title":title,"objective":title,
+            "scope":[format!("{title}.txt")]})).to_string()
+    };
+    assert_eq!(wake(&s)["driver"]["model"], "gemini-4-neon");
+    assert!(dispatch(&s, "before").contains("gpt-6.2-sol"));
+
+    assert!(!s.cli(&s.repo, &["quota", "prefer", "claude-weekly"]));
+    assert!(!s.cli(&s.repo, &["quota", "prefer", "claude", "--until", "3d"]));
+    assert!(!s.cli(&s.repo, &["quota", "prefer", "claude-weekly", "--until", "2020-01-01"]));
+    assert!(s.cli(&s.repo, &["quota", "prefer", "claude-weekly", "--until", "2099-12-25"]));
+    let woken = wake(&s);
+    assert_eq!(woken["driver"]["model"], "claude-opus-5-6", "{woken}");
+    assert!(woken.to_string().contains("PREFER claude-weekly until 2099-12-2"), "{woken}");
+    assert!(dispatch(&s, "during").contains("claude-sonnet-5-6"));
+    let status = tool_json(&s.call("ltg_status", json!({})));
+    assert_eq!(status["quota_preference"]["pool"], "claude-weekly");
+
+    assert!(s.cli(&s.repo, &["quota", "prefer", "--clear"]));
+    assert_eq!(wake(&s)["driver"]["model"], "gemini-4-neon");
+}
+
+#[test]
 fn quota_exhausted_until_refresh_without_reset_blocks_route_and_clears_on_refresh() {
     let s = Scenario::new();
     let caps = json!({

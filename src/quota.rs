@@ -1,9 +1,10 @@
 //! Explicit opt-in sharing. Profiles contain only named pools and their last observation.
 use crate::{
     common::{self, LtgError, LtgResult, QuotaEntry},
-    db, doctor, win,
+    db, doctor, route, win,
 };
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -79,6 +80,58 @@ pub fn write(home: &Path, alias: &str, changes: &[QuotaEntry]) -> LtgResult<()> 
         entries.push(q.clone());
     }
     win::atomic_write_bytes(&file, &serde_json::to_vec(&entries)?)
+}
+
+/// A subscription pool the owner wants spent first, in every project, until a date.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preference {
+    pub pool: String,
+    pub until: String, // UTC
+}
+
+fn preference_path(home: &Path) -> PathBuf {
+    home.join("quota").join("prefer.json")
+}
+
+/// The preference in force at `now`. An expired one needs no cleanup and reads as none.
+pub fn preferred(home: &Path, now: u64) -> LtgResult<Option<Preference>> {
+    let raw = match fs::read(preference_path(home)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found: Preference = serde_json::from_slice(&raw)?;
+    Ok(common::parse_iso_to_epoch_secs(&found.until)
+        .is_some_and(|t| t > now)
+        .then_some(found))
+}
+
+pub fn prefer(home: &Path, pool: &str, until: u64) -> LtgResult<Preference> {
+    let models = fs::read_to_string(route::ensure_models_toml(home)?)?;
+    let pools = route::routed_pools(&models)?;
+    if !pools.contains(pool) {
+        let known: Vec<&str> = pools.iter().map(String::as_str).collect();
+        return Err(LtgError::new(
+            "invalid_pool",
+            format!("no model in models.toml uses pool '{pool}'; use one of {}", known.join(", ")),
+        ));
+    }
+    if until <= common::unix_now_secs() {
+        return Err(LtgError::new("invalid_until", "--until must be in the future"));
+    }
+    let preference = Preference {
+        pool: pool.into(),
+        until: common::epoch_secs_to_iso(until),
+    };
+    win::atomic_write_bytes(&preference_path(home), &serde_json::to_vec(&preference)?)?;
+    Ok(preference)
+}
+
+pub fn clear_preference(home: &Path) -> LtgResult<()> {
+    match fs::remove_file(preference_path(home)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 fn observation(pool: &str, remaining: f64, reset: u64) -> Option<QuotaEntry> {
@@ -460,6 +513,25 @@ fn quota_windows_and_opt_in_profiles() {
     select(&db, &home, "two").unwrap();
     assert!(entries(&db, &home).unwrap().is_empty());
     assert!(write(&home, "../two", &[]).is_err());
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn preference_is_validated_replaced_and_expires_on_its_own() {
+    let home = std::env::temp_dir().join(format!("quota-prefer-{}", win::random_hex(8)));
+    fs::create_dir_all(&home).unwrap();
+    let now = common::unix_now_secs();
+    assert_eq!(preferred(&home, now).unwrap(), None);
+    assert_eq!(prefer(&home, "claude", now + 60).unwrap_err().code, "invalid_pool");
+    assert_eq!(prefer(&home, "claude-weekly", now).unwrap_err().code, "invalid_until");
+    prefer(&home, "codex-weekly", now + 60).unwrap();
+    let set = prefer(&home, "claude-weekly", now + 3600).unwrap();
+    assert_eq!(preferred(&home, now).unwrap(), Some(set.clone()));
+    assert_eq!(preferred(&home, now + 3599).unwrap(), Some(set));
+    assert_eq!(preferred(&home, now + 3600).unwrap(), None);
+    clear_preference(&home).unwrap();
+    clear_preference(&home).unwrap();
+    assert_eq!(preferred(&home, now).unwrap(), None);
     let _ = fs::remove_dir_all(home);
 }
 
