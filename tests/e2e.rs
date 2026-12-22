@@ -1375,3 +1375,29 @@ fn wake_reads_the_model_list_t3_recorded_instead_of_the_drivers_copy() {
     let woke = tool_json(&s.call("ltg_wake", typo));
     assert_eq!(woke["new_models"], json!(["codex/gpt-6.1-luna"]), "{woke}");
 }
+
+#[test]
+fn antigravity_command_tasks_state_the_post_turn_kill_limit() {
+    let s = Scenario::new();
+    let caps = json!({"providers":[
+        {"providerInstanceId":"antigravity","models":["gemini-helium"]},
+        {"providerInstanceId":"codex","models":["gpt-6.2-sol"]}
+    ]});
+    tool_json(&s.call("ltg_wake", json!({"host":"t3","capabilities_json":caps})));
+    let dispatch = |kind: &str, provider: &str, model: &str| {
+        let d = tool_json(&s.call("ltg_dispatch", json!({
+            "host":"t3","kind":kind,"title":format!("{kind} {provider}"),"objective":"train 40 iterations","isolation":"shared",
+            "isolation_reason":"fixture","scope_paths":["src"],"override_provider":provider,"override_model":model,"override_reason":"fixture"
+        })));
+        assert_eq!(d["route"]["provider_instance"], provider, "{d}");
+        let task = d["delegate_task_args"]["task"].as_str().unwrap().to_owned();
+        assert!(fs::read_to_string(d["brief_path"].as_str().unwrap()).unwrap().starts_with(&task));
+        task
+    };
+    for kind in ["run", "experiment", "edit"] {
+        let task = dispatch(kind, "antigravity", "gemini-helium");
+        assert!(task.contains("30 minutes after your turn ends"), "{task}");
+        assert!(!dispatch(kind, "codex", "gpt-6.2-sol").contains("after your turn ends"));
+    }
+    assert!(!dispatch("read", "antigravity", "gemini-helium").contains("after your turn ends"));
+}

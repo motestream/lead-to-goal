@@ -1373,8 +1373,17 @@ fn reserve(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value,
         let check = check_id.as_deref().map_or_else(String::new, |cid| {
             format!("\nCheck: ltg x --attempt {id} --check {cid}")
         });
+        // T3's Antigravity adapter holds a leftover command for 30 minutes, then closes the task and kills it.
+        let long_commands = if host == orca::HostKind::T3
+            && route.provider_instance == "antigravity"
+            && matches!(kind, "run" | "experiment" | "edit")
+        {
+            "\nLong commands: T3 closes this task 30 minutes after your turn ends and kills any command still running, whatever its `ltg x --timeout`. Stay in this turn and check every few minutes until each command exits, or run resumable parts under 25 minutes. If you can do neither, do not launch it; close as failed and say why."
+        } else {
+            ""
+        };
         let task = format!(
-            "[ltg:{id}] {effective_objective}{review_note}\nScope: {inline_scope}\nBase: {}{check}\nBrief: {}\nFinish: ltg close {id} --status done|failed|waiting --summary \"...\"",
+            "[ltg:{id}] {effective_objective}{review_note}\nScope: {inline_scope}\nBase: {}{check}{long_commands}\nBrief: {}\nFinish: ltg close {id} --status done|failed|waiting --summary \"...\"",
             short(&base_oid),
             brief_path.display()
         );
