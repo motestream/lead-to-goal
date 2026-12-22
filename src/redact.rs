@@ -167,6 +167,10 @@ fn scrub_line(line: &str, count: &mut usize) -> String {
     out
 }
 
+pub(crate) fn sensitive_text(text: &str) -> bool {
+    sanitize_text(text).1 != 0
+}
+
 fn sanitize_text(text: &str) -> (String, usize) {
     static BEGIN: OnceLock<Regex> = OnceLock::new();
     static END: OnceLock<Regex> = OnceLock::new();

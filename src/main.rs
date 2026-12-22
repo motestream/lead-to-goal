@@ -33,6 +33,9 @@ const USAGE: &str = "usage: ltg <command>
   baseline [--cwd <dir>] --expect-oid <oid> --reason <text>
   reconcile [--cwd <dir>] --host t3|orca [--driver-thread <id>]
   status [--cwd <dir>] [--days <n>] [--json]
+  relay decide|create|status|audit-baton|dispatch|eval|select|abort|rollback [--cwd <dir>]
+    [--thread <driver>] [--objective <id>] [--mode auto|normal|relay|swarm] [--relay <id>] [--attempt <id>]
+    [--epoch <n> --generation <n> --seq <n> --key <id>] [--reason <text>]
   x [--timeout <s>] [--check <id>] [--attempt <id>] [--cwd <dir>] (--ps1-b64 <b64> | -- <exe> <args...>)
   slice <sha_prefix> [--cwd <dir>] [--lines A:B] [--grep RE] [-C <n>]
   close <attempt_id> [--cwd <dir>] [--status done|failed|waiting] [--summary <text>] [--from <path>] [--review-by <utc>] [--verdict approve|changes_requested --reviewed-hash <hash>]
@@ -324,6 +327,31 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     1
                 }
             }
+        }
+        "relay" => {
+            let strings = [("--thread","thread_id"),("--objective","objective_id"),("--mode","requested_mode"),("--relay","relay_id"),
+                ("--attempt","attempt_id"),("--key","idempotency_key"),("--reason","reason")];
+            let numbers = [("--epoch","epoch"),("--generation","generation"),("--seq","expected_seq")];
+            let flags = strings.iter().chain(&numbers).map(|p|p.0).chain(["--cwd"]).collect::<Vec<_>>();
+            let o = opts(rest, &flags, &[], 1)?;
+            let action = match o.positional[0].as_str() {
+                "dispatch" => "dispatch_leg",
+                "eval" => "evaluate_leg",
+                "audit-baton" => "audit_baton",
+                s @ ("decide" | "create" | "status" | "select" | "abort" | "rollback") => s,
+                _ => return Err("unknown relay command".into()),
+            };
+            let mut args = json!({"action":action});
+            for (flag, name) in strings {
+                if let Some(v) = o.get(flag) { args[name] = json!(v); }
+            }
+            for (flag, name) in numbers {
+                if o.get(flag).is_some() { args[name] = json!(o.num::<u64>(flag,0)?); }
+            }
+            report(cwd_of(&o).and_then(|cwd|{
+                args["cwd"]=json!(cwd);
+                mcp::handle_tool_call("ltg_relay",&args).and_then(|v|pretty(&v))
+            }))
         }
         "guard" => {
             let o = opts(rest, &["--cwd", "--project", "--thread"], &[], 1)?;

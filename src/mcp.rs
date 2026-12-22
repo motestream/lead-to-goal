@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 mod maintenance;
 #[path = "strategy.rs"]
 pub mod strategy;
+#[path = "relay.rs"]
+pub mod relay;
 pub use maintenance::{baseline, reconcile, upgrade};
 
 fn read_frame(input: &mut impl BufRead) -> io::Result<Option<(Vec<u8>, bool)>> {
@@ -173,7 +175,13 @@ fn tools_list_schema() -> Value {
             ("next_due_at",json!({"type":"string","description":"For update: override the next due time (now, a duration, or a date-time)."})),
             ("until",json!({"type":"string","description":"For snooze: a duration such as 6h, or a date-time."})),
             ("note",json!({"type":"string","description":"For done: what was done, e.g. the attempt id or result."})),
-            ("include_prompt",json!({"type":"boolean","default":true,"description":"For list."}))])
+            ("include_prompt",json!({"type":"boolean","default":true,"description":"For list."}))]),
+        tool("ltg_relay", "Decide Normal/Relay/Swarm from trusted profiles, or advance one research campaign. Read status first. Writes require epoch, generation, relay_id, expected_seq and idempotency_key.", &["action"], &[
+            ("action",json!({"enum":["decide","status","create","audit_baton","dispatch_leg","evaluate_leg","select","abort","rollback"]})),
+            ("thread_id",string()),("objective_id",string()),("requested_mode",json!({"enum":["auto","normal","relay","swarm"]})),
+            ("relay_id",string()),("epoch",integer()),("generation",integer()),
+            ("expected_seq",json!({"type":"integer","minimum":0})),("idempotency_key",string()),
+            ("attempt_id",string()),("reason",string()),("host",json!({"enum":["t3","orca"]}))])
     ]})
 }
 
@@ -292,7 +300,7 @@ const DORMANT: &str = "repository is not initialized/trusted with ltg; call ltg_
 const REPIN: &str = "Review ltg.toml diff and run `ltg trust` explicitly to re-pin.";
 
 pub fn handle_tool_call(name: &str, args: &Value) -> LtgResult<Value> {
-    if !matches!(name, "ltg_init" | "ltg_wake" | "ltg_dispatch" | "ltg_settle" | "ltg_status" | "ltg_reminder") {
+    if !matches!(name, "ltg_init" | "ltg_wake" | "ltg_dispatch" | "ltg_settle" | "ltg_status" | "ltg_reminder" | "ltg_relay") {
         return Err(LtgError::new("unknown_tool", name));
     }
     let cwd = Path::new(required(args, "cwd")?);
@@ -306,7 +314,8 @@ pub fn handle_tool_call(name: &str, args: &Value) -> LtgResult<Value> {
         return if name == "ltg_wake" { Ok(json!({"dormant":true,"reason":DORMANT})) }
             else { Err(LtgError::new("untrusted", DORMANT)) };
     }
-    let read_only = name == "ltg_status" || (name == "ltg_reminder" && args["action"].as_str().is_none_or(|a| a == "list"));
+    let read_only = name == "ltg_status" || (name == "ltg_reminder" && args["action"].as_str().is_none_or(|a| a == "list"))
+        || (name == "ltg_relay" && matches!(args["action"].as_str(), Some("status" | "audit_baton" | "decide")));
     let _lock = (!read_only).then(|| repo.mutation_lock()).transpose()?;
     let config = match repo.trust()? {
         TrustState::Trusted { config, .. } => config,
@@ -318,10 +327,19 @@ pub fn handle_tool_call(name: &str, args: &Value) -> LtgResult<Value> {
     };
     let mut conn = repo.open()?;
     match name {
-        "ltg_wake" => wake(&repo, &config, &mut conn, args),
+        "ltg_relay" => relay::handle(&repo, &config, &mut conn, args),
+        "ltg_wake" => {
+            let mut out = wake(&repo, &config, &mut conn, args)?;
+            relay::annotate(&repo, &config, &conn, &mut out);
+            Ok(out)
+        }
         "ltg_dispatch" => dispatch(&repo, &config, &mut conn, args),
         "ltg_settle" => settle(&repo, &config, &mut conn, args),
-        "ltg_status" => status(&repo, &config, &conn, args),
+        "ltg_status" => {
+            let mut out = status(&repo, &config, &conn, args)?;
+            if args["attempt_id"].is_null() { relay::annotate(&repo, &config, &conn, &mut out); }
+            Ok(out)
+        }
         "ltg_reminder" => reminder::handle(&mut conn, args),
         _ => Err(LtgError::new("unknown_tool", name)),
     }
@@ -1155,6 +1173,10 @@ fn paths_overlap(left: &str, right: &str) -> bool {
 }
 
 fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) -> LtgResult<Value> {
+    reserve(repo, config, conn, args, None)
+}
+
+fn reserve(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value, mut research: Option<&mut relay::Reservation>) -> LtgResult<Value> {
     let fence = fence_arg(args)?;
     let kind = required(args, "kind")?;
     let title = required(args, "title")?;
@@ -1287,6 +1309,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
     let result = db::with_immediate_tx(conn, |tx| {
         db::assert_fence(tx, fence)?;
         let charter = strategy::validate(tx,lineage.as_deref(),kind,&route.model,&route.effort_value)?;
+        if research.is_some() && charter.is_some() { return Err(invalid("research cannot inherit a strategy charter")); }
         let effective_objective = match charter {
             Some(c) if !objective.trim_start().starts_with(c) => format!(
                 "{c}\n\nFactual context from driver (verify primary files and raw data directly):\n{objective}"
@@ -1313,7 +1336,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
         let id = db::next_seq_id(tx, "a")?;
         let client_request_id = format!("ltg-{}-{id}-{}", short(&repo.id), win::random_hex(4));
         let mut cards = Vec::new();
-        for card in db::list_active_cards(tx, i64::MAX as usize)? {
+        for card in if research.is_some() { Vec::new() } else { db::list_active_cards(tx, i64::MAX as usize)? } {
             let bindings: Vec<String> = serde_json::from_str(&card.binds_to_json)?;
             if (lineage.is_some() && card.lineage_id == lineage)
                 || bindings.iter().any(|b| {
@@ -1344,6 +1367,9 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
             short(&base_oid),
             brief_path.display()
         );
+        let task = if research.is_some() {
+            format!("[ltg:{id}] {effective_objective}")
+        } else { task };
         let ticket = common::TicketPayload {
             attempt_id: id.clone(),
             epoch: fence.epoch,
@@ -1364,6 +1390,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
             serde_json::to_string_pretty(&cards)?,
             bet.as_deref().unwrap_or("none")
         );
+        let brief = if research.is_some() { task.clone() } else { brief };
         db::insert_attempt(
             tx,
             &NewAttempt {
@@ -1435,6 +1462,7 @@ fn dispatch(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value
                 );
             }
         }
+        if let Some(leg) = &mut research { leg.record(tx, &id, &base_oid, &mut resp)?; }
         Ok(resp)
     });
     if result.is_err() {
@@ -1779,6 +1807,7 @@ fn land(repo: &Repo, config: &LtgConfig, conn: &mut Connection, fence: EpochFenc
     };
     let branch = repo.branch(config)?;
     let worktree = worktree.ok_or_else(|| invalid("existing source_worktree"))?;
+    relay::check_landing(repo, config, conn, &attempt, &closed_oid)?;
     let fast = config.checks.get("fast").ok_or_else(|| {
         LtgError::new(
             "missing_fast_check",
@@ -2193,7 +2222,7 @@ mod tests {
         let schema = tools_list_schema();
         let tools = schema["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["ltg_init", "ltg_wake", "ltg_dispatch", "ltg_settle", "ltg_status", "ltg_reminder"]);
+        assert_eq!(names, ["ltg_init", "ltg_wake", "ltg_dispatch", "ltg_settle", "ltg_status", "ltg_reminder", "ltg_relay"]);
 
         let wake_props = &tools[1]["inputSchema"]["properties"];
         assert_eq!(wake_props["driver_mode"]["default"], "standard");

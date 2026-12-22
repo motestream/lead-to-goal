@@ -322,6 +322,8 @@ pub struct LtgConfig {
     #[serde(default)]
     pub reality: Option<CheckDef>,
     #[serde(default)]
+    pub research: crate::mcp::relay::Policy,
+    #[serde(default)]
     pub checks: BTreeMap<String, CheckDef>,
 }
 
@@ -339,6 +341,7 @@ impl Default for LtgConfig {
             roll_cum_in_tok: 2_500_000,
             opt_in_line_ratchet: false,
             reality: None,
+            research: Default::default(),
             checks: BTreeMap::new(),
         }
     }

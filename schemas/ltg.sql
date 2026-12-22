@@ -153,6 +153,41 @@ CREATE INDEX IF NOT EXISTS idx_runs_attempt_check
 CREATE INDEX IF NOT EXISTS idx_runs_created
     ON runs(created_at);
 
+-- Research campaigns use their own revision clock. A worker reservation and
+-- the corresponding leg/event must commit in the same transaction.
+CREATE TABLE IF NOT EXISTS research_campaigns (
+    id TEXT PRIMARY KEY,
+    objective TEXT NOT NULL,
+    budget_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    state_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS research_by_objective ON research_campaigns(objective);
+CREATE TABLE IF NOT EXISTS research_legs (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+    campaign TEXT NOT NULL REFERENCES research_campaigns(id)
+);
+CREATE TABLE IF NOT EXISTS research_events (
+    campaign TEXT NOT NULL REFERENCES research_campaigns(id),
+    seq INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    event_hash TEXT NOT NULL,
+    PRIMARY KEY(campaign,seq),
+    UNIQUE(campaign,request_id)
+);
+-- Claim an external effect before starting it. An interrupted measurement
+-- never silently re-runs on a retried MCP request.
+CREATE TABLE IF NOT EXISTS research_checks (
+    campaign TEXT NOT NULL REFERENCES research_campaigns(id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(id),
+    stage TEXT NOT NULL CHECK(stage IN ('dev','parent','candidate')),
+    oid TEXT NOT NULL,
+    run_id INTEGER UNIQUE REFERENCES runs(id),
+    PRIMARY KEY(campaign,attempt_id,stage)
+);
+
 -- 4. cards: optional driver-authored durable lessons for knowledge that cannot be encoded as an executable test.
 --    Matches the exact minimal fields surviving live production across Types A, B, and C.
 CREATE TABLE IF NOT EXISTS cards (

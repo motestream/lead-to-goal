@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDir(PathBuf);
 
+#[path = "research/relay.rs"]
+mod relay;
+
 impl TempDir {
     fn new(tag: &str) -> Self {
         let nanos = SystemTime::now()

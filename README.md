@@ -104,6 +104,7 @@ cargo build --release
 | `ltg_dispatch` | Select model/effort via `kind` + `stakes` + `attempt` + `need` + `exclude_vendors`, reserve an attempt, write `briefs/<id>.md` & ticket, and return ready-to-run host args (`delegate_task_args` on T3 / `orca_worker_start` on Orca) |
 | `ltg_settle` | `bind`, `adopt`, `land` (rebase -> contract diff check -> trusted reverify -> fast-forward merge), `abandon` (preserve in `refs/ltg/attic/<id>`), `park`, `card`, `frontier`, `wait_resolve`, `quota`, `report_issue` |
 | `ltg_status` | Summarize verification rate, overrides, worktrees, cards, and quotas |
+| `ltg_relay` | [Normal, Relay and Swarm](docs/research-modes.md) for opt-in, budgeted optimization. Read the decision, reserve isolated or explicitly context-only legs, measure and confirm one candidate, then require independent review before landing |
 | `ltg_reminder` | List, add, update, remove, complete or snooze project reminders: prompts on an interval, local weekday/day-of-month/time slots, or a single time, listed by `ltg_wake` once due (replaces host scheduled tasks; see [operations](docs/operations.md#reminders-instead-of-scheduled-tasks)) |
 
 ## CLI Commands (Workers & Operators)
@@ -121,6 +122,8 @@ ltg close <attempt_id> --status done|failed|waiting --summary "..."
 ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # Garbage-collect pending worktrees
 ltg reminder list|add|update|remove|done|snooze [id] [--every 12h | --times 09:00 [--weekdays mon] [--monthdays 1] | --at <time>] ...
                                             # Manage reminders surfaced by ltg_wake once due
+ltg relay decide --objective <id>           # Read-only recommendation for a trusted research objective
+ltg relay status --relay <id>               # Campaign state, evidence and next action
 ltg upgrade [--cwd <dir>] [--apply]
 ltg strategy status [--cwd <dir>]          # Driver consultation cadence and costs
 ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
