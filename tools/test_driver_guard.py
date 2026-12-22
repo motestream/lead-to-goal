@@ -82,10 +82,12 @@ INSERT INTO session_message VALUES('ses_old',1,'idle'),('ses_old',2,'idle');
 
 def exercise(binary, tmp):
     requests = []
+    project_requests = []
 
     class Receiver(BaseHTTPRequestHandler):
         def do_POST(self):
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            (project_requests if self.path == "/project" else requests).append(body)
             self.send_response(204)
             self.end_headers()
 
@@ -144,10 +146,25 @@ INSERT INTO orchestration_v2_projection_runs(thread_id,run_id,ordinal,status,com
             assert not run("guard", "scan")["notification_attempted"]
             run("guard", "resume")
             assert run("guard", "scan")["notification_attempted"]
+            # A project's monitor alert goes to that project's receiver only. Without one it
+            # must fail every time instead of falling back to the harness webhook.
+            for _ in range(2):
+                assert subprocess.run([binary, "guard", "alert"], cwd=repo, env=env, capture_output=True).returncode
+            for bad in ("", "ftp://127.0.0.1/project", "http://example.com/project"):
+                assert subprocess.run([binary, "guard", "receiver"], cwd=repo, env=env, input=bad.encode(),
+                                      capture_output=True).returncode, bad
+            url = f"http://127.0.0.1:{server.server_port}/project\n"
+            shown = subprocess.check_output([binary, "guard", "receiver"], cwd=repo, env=env, input=url.encode())
+            assert b"/project" not in shown
             assert run("guard", "alert")["notification_attempted"]
             assert run("guard", "alert")["deduplicated"]
-            assert run("guard", "pending")["drivers"][0]["alert"]
-            assert [r["kind"] for r in requests] == ["driver_recovery", "driver_recovery", "monitor_alert"]
+            assert run("guard", "status")["drivers"][0]["alert"]
+            assert not run("guard", "pending")["drivers"][0]["alert"]
+            run("guard", "hold")
+            assert not run("guard", "pending")["drivers"]
+            run("guard", "resume")
+            assert [(r["kind"], r["repo_id"]) for r in project_requests] == [("monitor_alert", registration["repo"])]
+            assert [r["kind"] for r in requests] == ["driver_recovery", "driver_recovery"]
             # A running turn silent for over an hour asks the receiver to check, once.
             db.execute("INSERT INTO orchestration_v2_projection_runs VALUES('t','live',9,'running',NULL,'2025-12-11T04:00:00Z')")
             db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES('t','live','2025-12-11T04:05:00Z')")

@@ -130,6 +130,7 @@ ltg baseline --expect-oid <full_oid> --reason "reviewed manual changes"
 ltg reconcile --host t3|orca [--driver-thread <id>]
 ltg guard enable --project <id> --thread <id> [--cwd <dir>]
 ltg guard hold|resume|alert [--cwd <dir>]
+ltg guard receiver [--cwd <dir>]
 ltg guard status|scan|pending
 ltg quota refresh <alias> [--monitor]
 ltg quota use <alias|local>

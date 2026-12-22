@@ -213,11 +213,15 @@ fn build_curl_webhook_stdin(url: &str, body_json: &str) -> String {
     )
 }
 
+fn valid_webhook_url(url: &str) -> bool {
+    ["https://", "http://127.0.0.1:", "http://localhost:"]
+        .iter()
+        .any(|p| url.starts_with(p))
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
 fn post_webhook_curl(url: &str, body_json: &str, max_time_s: u64) {
-    let valid = url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:");
-    if !valid {
+    if !valid_webhook_url(url) {
         return;
     }
     let curl = if cfg!(windows) {
@@ -254,6 +258,37 @@ fn post_webhook_curl(url: &str, body_json: &str, max_time_s: u64) {
     }
 }
 
+fn webhook_url(config: &Path) -> Option<String> {
+    let cfg: WebhookConfig = serde_json::from_slice(&fs::read(config).ok()?).ok()?;
+    let url = cfg.url.trim();
+    (cfg.enabled && valid_webhook_url(url)).then(|| url.to_owned())
+}
+
+/// Store where this project's own monitor alerts go. The URL carries a token.
+pub(crate) fn set_project_receiver(repo_dir: &Path, url: &str) -> LtgResult<()> {
+    let url = url.trim();
+    if !valid_webhook_url(url) {
+        return Err(LtgError::new("guard", "receiver must be an https:// or loopback URL"));
+    }
+    let config = serde_json::to_vec(&serde_json::json!({"url": url}))?;
+    crate::win::atomic_write_bytes(&webhook_config_path(repo_dir), &config)
+}
+
+pub(crate) fn project_receiver(repo_dir: &Path) -> Option<String> {
+    webhook_url(&webhook_config_path(repo_dir))
+}
+
+/// Post a project's monitor alert to its own receiver. The harness maintenance
+/// webhook never sees it.
+pub(crate) fn fire_project_alert(url: &str, repo_id: &str) -> bool {
+    if std::env::var("LTG_DISABLE_WEBHOOK").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let body = serde_json::json!({"kind": "monitor_alert", "source": "cli", "repo_id": repo_id});
+    post_webhook_curl(url, &body.to_string(), 5);
+    true
+}
+
 pub(crate) fn fire_webhook(
     ltg_home: &Path,
     issue_id: &str,
@@ -265,15 +300,9 @@ pub(crate) fn fire_webhook(
     if std::env::var("LTG_DISABLE_WEBHOOK").ok().as_deref() == Some("1") {
         return;
     }
-    let Ok(bytes) = fs::read(webhook_config_path(ltg_home)) else {
+    let Some(url) = webhook_url(&webhook_config_path(ltg_home)) else {
         return;
     };
-    let Ok(cfg) = serde_json::from_slice::<WebhookConfig>(&bytes) else {
-        return;
-    };
-    if !cfg.enabled || cfg.url.trim().is_empty() {
-        return;
-    }
     let body = serde_json::json!({
         "issue_id": issue_id,
         "kind": kind,
@@ -281,7 +310,6 @@ pub(crate) fn fire_webhook(
         "repo_id": repo_id,
     })
     .to_string();
-    let url = cfg.url.trim().to_string();
     if blocking {
         post_webhook_curl(&url, &body, 5);
     } else {

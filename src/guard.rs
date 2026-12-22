@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -218,13 +219,18 @@ fn store(layout: &RepoLayout, g: &Guard) -> LtgResult<()> {
 }
 
 // The monitor can only raise a fixed diagnostic flag. It cannot supply a prompt
-// or turn an explicit pause into permission to start a driver.
+// or turn an explicit pause into permission to start a driver. What it watches
+// belongs to the project, so only the project's own receiver is told.
 fn alert(home: &Path, cwd: &Path) -> LtgResult<Value> {
     let (id, root, _) = git::compute_repo_id(cwd)?;
     let layout = RepoLayout::for_repo(home, &id);
     trusted(&layout, &root)?;
     let path = layout.root.join("guard-alert.json");
     let now = common::unix_now_secs();
+    // Fail before recording, so a retry is not mistaken for a duplicate.
+    let receiver = doctor::project_receiver(&layout.root).ok_or_else(|| {
+        error("this project has no alert receiver. Set one with ltg guard receiver")
+    })?;
     {
         let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
         let g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE))?)?;
@@ -236,8 +242,18 @@ fn alert(home: &Path, cwd: &Path) -> LtgResult<Value> {
         }
         win::atomic_write_bytes(&path, &serde_json::to_vec(&now)?)?;
     }
-    doctor::fire_webhook(home, "check-alert", "monitor_alert", "cli", Some(&id), true);
-    Ok(json!({"notification_attempted":true}))
+    Ok(json!({"notification_attempted":doctor::fire_project_alert(&receiver, &id)}))
+}
+
+// The URL comes from stdin so its token stays out of process listings.
+fn receiver(home: &Path, cwd: &Path) -> LtgResult<Value> {
+    let (id, root, _) = git::compute_repo_id(cwd)?;
+    let layout = RepoLayout::for_repo(home, &id);
+    trusted(&layout, &root)?;
+    let mut url = String::new();
+    std::io::stdin().lock().take(4096).read_to_string(&mut url)?;
+    doctor::set_project_receiver(&layout.root, url.trim_start_matches('\u{feff}'))?;
+    Ok(json!({"repo":id,"receiver":"set"}))
 }
 
 fn recent_alert(layout: &RepoLayout, now: u64) -> bool {
@@ -353,7 +369,8 @@ fn check_signal(g: &mut Guard, run: &str, now: u64) -> bool {
 fn evaluate(layout: &RepoLayout, mode: &str, now: u64) -> LtgResult<(Value, bool)> {
     let _lock = win::lock_file_exclusive(&layout.root.join("guard.lock"))?;
     let mut g: Guard = serde_json::from_slice(&fs::read(layout.root.join(FILE))?)?;
-    let alert = recent_alert(layout, now);
+    // `pending` is the harness receiver's work list. A project's monitor alert is not on it.
+    let alert = mode != "pending" && recent_alert(layout, now);
     if g.hold {
         return Ok((
             json!({"repo":layout.repo_id,"state":"held","alert":alert,"thread":g.thread,"project":g.project}),
@@ -473,11 +490,12 @@ pub fn command(
     match mode {
         "restart-check" => return native::restart_check(),
         "alert" => return alert(&home, cwd),
+        "receiver" => return receiver(&home, cwd),
         "enable" | "resume" | "hold" => return setup(mode, &home, cwd, project, thread),
         "scan" | "pending" | "status" => {}
         _ => {
             return Err(error(
-                "expected enable, resume, hold, alert, scan, pending, restart-check or status",
+                "expected enable, resume, hold, receiver, alert, scan, pending, restart-check or status",
             ));
         }
     }
