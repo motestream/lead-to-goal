@@ -103,9 +103,9 @@ pub struct RouteRequest {
     pub override_effort: Option<String>,
     pub override_reason: Option<String>,
     pub requested_isolation: Option<String>,
-    /// Pool the owner wants spent first (`ltg quota prefer`).
+    /// Pools the owner wants spent first (`ltg quota prefer`).
     #[serde(default)]
-    pub prefer_pool: Option<String>,
+    pub prefer_pools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -919,7 +919,7 @@ pub fn select_driver(
     caps: &Value,
     quotas: &[QuotaEntry],
     now: u64,
-    prefer_pool: Option<&str>,
+    prefer_pools: Vec<String>,
 ) -> LtgResult<RouteDecision> {
     let req = RouteRequest {
         kind: "driver".into(),
@@ -934,7 +934,7 @@ pub fn select_driver(
         override_effort: None,
         override_reason: None,
         requested_isolation: None,
-        prefer_pool: prefer_pool.map(str::to_owned),
+        prefer_pools,
     };
     select(
         models,
@@ -1235,10 +1235,11 @@ fn select(
                     // The owner's preference outranks pace and vendor balance, but not fitness:
                     // last-resort workers never qualify, and backups only for routine work.
                     // Once only the 5% reserve is left, the pool no longer attracts work.
+                    // Several preferred pools share the work by the usual fitness and pace order.
                     let preferred = req
-                        .prefer_pool
-                        .as_ref()
-                        .is_some_and(|pool| spec.quota_pools.contains(pool))
+                        .prefer_pools
+                        .iter()
+                        .any(|pool| spec.quota_pools.contains(pool))
                         && band < PoolBand::Reserve
                         && (role == "driver"
                             || group_index == 0
@@ -1451,7 +1452,7 @@ mod tests {
             override_effort: None,
             override_reason: None,
             requested_isolation: None,
-            prefer_pool: None,
+            prefer_pools: vec![],
         }
     }
 
@@ -1648,7 +1649,7 @@ mod tests {
             quotas
         };
         let prefer = |kind: &str| RouteRequest {
-            prefer_pool: Some("claude-weekly".into()),
+            prefer_pools: vec!["claude-weekly".into()],
             ..base_req(kind)
         };
 
@@ -1684,22 +1685,68 @@ mod tests {
         let reserve = with_claude(4.0);
         assert_ne!(pick(&prefer("edit"), &reserve).underlying_vendor, "anthropic");
         let mut read = prefer("read");
-        read.prefer_pool = Some("google-ai-plan-monthly".into());
+        read.prefer_pools = vec!["google-ai-plan-monthly".into()];
         assert_eq!(pick(&read, &healthy_quotas(now)).model, "claude-haiku-5-5");
 
         // Drivers follow the preference and return to the usual order at the reserve.
         let caps = json!({"providers":[
             {"providerInstanceId":"antigravity","models":["gemini-4-neon"]},
+            {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
             {"providerInstanceId":"claudeAgent","models":["claude-opus-5-6","claude-fable-5-2"]}
         ]});
-        let driver = |pools: &[QuotaEntry], pool: Option<&str>| {
-            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, pools, now, pool)
+        let driver = |pools: &[QuotaEntry], prefer: &[&str]| {
+            let prefer = prefer.iter().map(|p| p.to_string()).collect();
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, pools, now, prefer)
                 .unwrap()
                 .model
         };
-        assert_eq!(driver(&over_pace, None), "gemini-4-neon");
-        assert_eq!(driver(&over_pace, Some("claude-weekly")), "claude-opus-5-6");
-        assert_eq!(driver(&reserve, Some("claude-weekly")), "gemini-4-neon");
+        assert_eq!(driver(&over_pace, &[]), "gemini-4-neon");
+        assert_eq!(driver(&over_pace, &["claude-weekly"]), "claude-opus-5-6");
+        assert_eq!(driver(&reserve, &["claude-weekly"]), "gemini-4-neon");
+
+        // With two preferred pools the driver keeps the listed order between them.
+        let both = ["claude-weekly", "codex-weekly"];
+        assert_eq!(driver(&over_pace, &both), "claude-opus-5-6");
+        assert_eq!(driver(&reserve, &both), "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn two_preferred_pools_share_work_ahead_of_every_other_pool() {
+        let now = 1_800_000_000;
+        // Remaining share at half the week. The unpreferred Gemini pools are untouched.
+        let vendor = |kind: &str, stakes: Stakes, claude: f64, codex: f64| {
+            let mut quotas = healthy_quotas(now);
+            for q in &mut quotas {
+                q.remaining_pct = match q.pool.split('-').next() {
+                    Some("claude") => claude,
+                    Some("codex") => codex,
+                    _ => 100.0,
+                };
+            }
+            let req = RouteRequest {
+                stakes,
+                prefer_pools: vec!["claude-weekly".into(), "codex-weekly".into()],
+                ..base_req(kind)
+            };
+            select_route(DEFAULT_MODELS_TOML, &req, None, &quotas, &HashMap::new(), now)
+                .unwrap()
+                .underlying_vendor
+        };
+        for kind in ["run", "edit", "experiment", "design"] {
+            for stakes in [Stakes::Routine, Stakes::High, Stakes::Critical] {
+                // Both far over pace: still one of the two, never Gemini.
+                assert_ne!(vendor(kind, stakes, 12.0, 10.0), "google", "{kind}");
+                // One at its reserve: the other takes over.
+                assert_eq!(vendor(kind, stakes, 4.0, 10.0), "openai", "{kind}");
+                assert_eq!(vendor(kind, stakes, 10.0, 4.0), "anthropic", "{kind}");
+            }
+        }
+        // Codex is only a backup for harder reads, so there it leads for routine work alone.
+        assert_eq!(vendor("read", Stakes::Routine, 4.0, 10.0), "openai");
+        assert_eq!(vendor("read", Stakes::High, 4.0, 10.0), "google");
+        // Between equal peers, the pool with more headroom goes first.
+        assert_eq!(vendor("edit", Stakes::Routine, 40.0, 20.0), "anthropic");
+        assert_eq!(vendor("edit", Stakes::Routine, 20.0, 40.0), "openai");
     }
 
     #[test]
@@ -1972,7 +2019,7 @@ mod tests {
             (Stakes::High, "high"),
             (Stakes::Critical, "xhigh"),
         ] {
-            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &[], now, None).unwrap();
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &[], now, vec![]).unwrap();
             assert_eq!(d.model, "gemini-4-neon");
             assert_eq!(d.options_json["thought_level"], effort);
         }
@@ -1980,7 +2027,7 @@ mod tests {
         // worker braking preserves capacity for the driver.
         let spent = [make_quota("gemini-weekly", 2., now + 86400, now)];
         for stakes in [Stakes::High, Stakes::Critical] {
-            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent, now, None).unwrap();
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent, now, vec![]).unwrap();
             assert_eq!(d.model, "gemini-4-neon");
         }
         let spent_both = [
@@ -1989,7 +2036,7 @@ mod tests {
         ];
         for stakes in [Stakes::High, Stakes::Critical] {
             let d =
-                select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent_both, now, None).unwrap();
+                select_driver(DEFAULT_MODELS_TOML, stakes, 2000, &caps, &spent_both, now, vec![]).unwrap();
             assert_eq!(d.model, "gemini-4-neon");
         }
         // When the primary driver model is unavailable in live capabilities, driver falls back to the next provider.
@@ -1998,7 +2045,7 @@ mod tests {
             {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]}
         ]});
         let d_fallback =
-            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &no_gemini, &spent, now, None).unwrap();
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &no_gemini, &spent, now, vec![]).unwrap();
         assert_eq!(d_fallback.model, "gpt-6.3-astra");
         let with_opus = json!({"providers":[
             {"providerInstanceId":"codex","models":["gpt-6.3-astra"]},
@@ -2009,11 +2056,11 @@ mod tests {
             (Stakes::High, "high"),
             (Stakes::Critical, "xhigh"),
         ] {
-            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 750_000, &with_opus, &[], now, None).unwrap();
+            let d = select_driver(DEFAULT_MODELS_TOML, stakes, 750_000, &with_opus, &[], now, vec![]).unwrap();
             assert_eq!(d.model, "claude-opus-5-6");
             assert_eq!(d.options_json, json!({"effort": effort}));
         }
-        let larger = select_driver(DEFAULT_MODELS_TOML, Stakes::High, 750_001, &with_opus, &[], now, None).unwrap();
+        let larger = select_driver(DEFAULT_MODELS_TOML, Stakes::High, 750_001, &with_opus, &[], now, vec![]).unwrap();
         assert_eq!(larger.model, "gpt-6.3-astra");
         let partial = json!({"providers":[{"providerInstanceId":"codex","omittedModels":4,
             "models":[{"id":"gpt-6.3-astra", "efforts":["medium"]}]}]});
@@ -2024,14 +2071,14 @@ mod tests {
             &partial,
             &[],
             now,
-            None,
+            vec![],
         )
         .unwrap();
         assert_eq!(d.model, "gpt-6.3-astra");
         assert_eq!(d.effort_value, "medium");
         assert!(d.effort_capped);
         assert!(
-            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 900_000, &caps, &[], now, None).is_err()
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 900_000, &caps, &[], now, vec![]).is_err()
         );
         assert!(
             select_route(
@@ -2053,7 +2100,7 @@ mod tests {
             {"providerInstanceId":"claudeAgent","models":["claude-fable-5-2"]}
         ]});
         assert!(detect_new_models(DEFAULT_MODELS_TOML, &caps).is_empty());
-        let driver = select_driver(DEFAULT_MODELS_TOML, Stakes::Critical, 0, &caps, &[], 0, None).unwrap();
+        let driver = select_driver(DEFAULT_MODELS_TOML, Stakes::Critical, 0, &caps, &[], 0, vec![]).unwrap();
         assert_eq!(driver.model, "claude-fable-5-2");
         let mut req = base_req("design");
         req.override_model = Some("gpt-6.2-astra".into());
@@ -2387,7 +2434,7 @@ mod tests {
             &caps,
             &driver_quotas,
             now,
-            None,
+            vec![],
         )
         .unwrap();
         assert_eq!(d_drv.model, "gemini-4-neon");
@@ -2483,7 +2530,7 @@ mod tests {
             make_quota("codex-weekly", 98.0, early_week, now),  // m = -0.2% (Ok)
         ];
         assert_eq!(
-            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_tight, now, None)
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_tight, now, vec![])
                 .unwrap()
                 .model,
             "gemini-4-neon"
@@ -2493,7 +2540,7 @@ mod tests {
             make_quota("codex-weekly", 98.0, early_week, now),
         ];
         assert_eq!(
-            select_driver(DEFAULT_MODELS_TOML, Stakes::Routine, 2000, &caps, &driver_reserve, now, None)
+            select_driver(DEFAULT_MODELS_TOML, Stakes::Routine, 2000, &caps, &driver_reserve, now, vec![])
                 .unwrap()
                 .model,
             "gemini-4-neon"
@@ -2503,7 +2550,7 @@ mod tests {
             make_quota("codex-weekly", 98.0, early_week, now),
         ];
         assert_eq!(
-            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_empty, now, None)
+            select_driver(DEFAULT_MODELS_TOML, Stakes::High, 2000, &caps, &driver_empty, now, vec![])
                 .unwrap()
                 .model,
             "gemini-4-neon"

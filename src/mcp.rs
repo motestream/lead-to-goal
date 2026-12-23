@@ -292,7 +292,7 @@ pub fn refresh_models(cwd: &Path, host: orca::HostKind, caps: &Value) -> LtgResu
         &observed,
         &quotas(&conn)?,
         common::unix_now_secs(),
-        preference()?.as_ref().map(|p| p.pool.as_str()),
+        preferred_pools()?,
     );
     Ok(
         json!({"host":host.as_str(),"catalog_revision":stamp["catalog"],"standard_driver":pick.ok(),
@@ -479,8 +479,12 @@ fn quotas(conn: &Connection) -> LtgResult<Vec<QuotaEntry>> {
     crate::quota::entries(conn, &common::ltg_home_dir()?)
 }
 
-fn preference() -> LtgResult<Option<crate::quota::Preference>> {
+fn preferences() -> LtgResult<Vec<crate::quota::Preference>> {
     crate::quota::preferred(&common::ltg_home_dir()?, common::unix_now_secs())
+}
+
+fn preferred_pools() -> LtgResult<Vec<String>> {
+    Ok(preferences()?.into_iter().map(|p| p.pool).collect())
 }
 
 fn wake_prefix(goal: &str, rules: &str, version: i64) -> String {
@@ -577,12 +581,16 @@ fn stagnating(attempts: &[db::AttemptSummary], threshold: Option<i64>) -> Vec<St
 
 fn quota_text(
     entries: &[QuotaEntry],
-    preference: Option<&crate::quota::Preference>,
+    preferences: &[crate::quota::Preference],
     now: u64,
 ) -> String {
     // First, so that a clipped wake still shows it.
-    let preference = preference.map(|p| {
-        format!("PREFER {} until {} (owner setting, routing applies it)", p.pool, p.until)
+    let preferred: Vec<_> = preferences
+        .iter()
+        .map(|p| format!("{} until {}", p.pool, p.until))
+        .collect();
+    let preference = (!preferred.is_empty()).then(|| {
+        format!("PREFER {} (owner setting, routing applies it)", preferred.join(", "))
     });
     let readings = entries
         .iter()
@@ -653,7 +661,7 @@ fn driver_plan(
             live,
             &quotas(conn)?,
             common::unix_now_secs(),
-            preference()?.as_ref().map(|p| p.pool.as_str()),
+            preferred_pools()?,
         ) {
             Ok(pick) => {
                 let current = args["current_model"].as_str();
@@ -1016,7 +1024,7 @@ fn wake(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value) ->
     }
     let reality = run_reality_probe(&repo.root, config);
     let (progress_line, progress_json) = progress_facts(conn, now)?;
-    let quota = quota_text(&quotas(conn)?, preference()?.as_ref(), common::unix_now_secs());
+    let quota = quota_text(&quotas(conn)?, &preferences()?, common::unix_now_secs());
     let health = metrics(conn, 7)?;
     if !ingest.prompt_known {
         flags.push("PROMPT_USAGE_UNKNOWN".into());
@@ -1336,7 +1344,7 @@ fn reserve(repo: &Repo, config: &LtgConfig, conn: &mut Connection, args: &Value,
         override_effort: optional(args, "override_effort"),
         override_reason: optional(args, "override_reason"),
         requested_isolation: isolation,
-        prefer_pool: preference()?.map(|p| p.pool),
+        prefer_pools: preferred_pools()?,
     };
     let host = orca::detect_host(optional(args, "host").as_deref())?;
     let caps_key = format!("capabilities_{}", host.as_str());
@@ -2206,8 +2214,8 @@ fn status(repo: &Repo, config: &LtgConfig, conn: &Connection, args: &Value) -> L
         .map(|(model, pct)| format!("{model} {:.1}%", pct.as_f64().unwrap_or_default())).collect::<Vec<_>>().join(" · ");
     let effort = &metrics["effort_pct"];
     let now = common::unix_now_secs();
-    let preference = preference()?;
-    let quota_summary = quota_text(&quotas, preference.as_ref(), now);
+    let preferences = preferences()?;
+    let quota_summary = quota_text(&quotas, &preferences, now);
     let wait_lines: Vec<_> = waits
         .iter()
         .map(|w| format!("{} {}", w.id, w.label))
@@ -2271,7 +2279,7 @@ fn status(repo: &Repo, config: &LtgConfig, conn: &Connection, args: &Value) -> L
         "open_worktrees":open,"max_open_worktrees":config.max_open_worktrees,"parked_worktrees":parked,"pending_gc_worktrees":pending,
         "strategy":strategy::summary(conn).unwrap_or_else(|e|json!({"error":e.code})),
         "metrics":metrics,"t3_ingest":ingest,"active_cards":active,"reopened_cards":reopened,"waits":waits,"stagnating_lineages":lineages,
-        "quotas":quotas,"quota_preference":preference,"table_reads":table_reads,"text":text,
+        "quotas":quotas,"quota_preferences":preferences,"table_reads":table_reads,"text":text,
         "asks":asks.json,"reminders":reminders.iter().map(|r| r.to_json(now, false)).collect::<Vec<_>>()}))
 }
 

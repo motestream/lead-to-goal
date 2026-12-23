@@ -46,7 +46,7 @@ const USAGE: &str = "usage: ltg <command>
   uninstall [--harness claude]
   quota use <alias|local> [--cwd <dir>]
   quota refresh <alias> [--monitor]
-  quota prefer [<pool> --until <date|time|3d> | --clear]   (every project; no arguments shows it)
+  quota prefer [<pool> --until <date|time|3d> | [<pool>] --clear]   (every project; repeat for more pools; no arguments shows them)
   quota set <pool> <rem_pct> <reset_iso> [--cwd <dir>]
   quota exhaust <pool> [--cwd <dir>]
   wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]
@@ -228,17 +228,17 @@ fn parse_until(raw: &str) -> Option<u64> {
         .or_else(|| reminder::parse_datetime(raw, reminder::Offset::Local))
 }
 
-fn quota_preference_text(preference: Option<quota::Preference>) -> LtgResult<String> {
-    let Some(p) = preference else {
-        return Ok("No preferred pool. Routing balances every pool by pace.".into());
-    };
-    let until = common::parse_iso_to_epoch_secs(&p.until).unwrap_or_default();
-    Ok(format!(
-        "Preferring {} in every project until {} ({}). It ends by itself; stop early with `ltg quota prefer --clear`.",
-        p.pool,
-        reminder::local_label(until, reminder::local_offset_minutes()),
-        p.until
-    ))
+fn quota_preference_text(preferences: &[quota::Preference]) -> String {
+    if preferences.is_empty() {
+        return "No preferred pool. Routing balances every pool by pace.".into();
+    }
+    let mut text = String::from("Preferred in every project:\n");
+    for p in preferences {
+        let until = common::parse_iso_to_epoch_secs(&p.until).unwrap_or_default();
+        let local = reminder::local_label(until, reminder::local_offset_minutes());
+        text.push_str(&format!("  {} until {local} ({})\n", p.pool, p.until));
+    }
+    text + "Each ends by itself; stop early with `ltg quota prefer [<pool>] --clear`."
 }
 
 fn wt_gc(cwd: &Path, apply: bool, confirmed: Option<&str>) -> LtgResult<String> {
@@ -617,11 +617,11 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             let home = common::ltg_home_dir();
             match (&o.positional[..], o.get("--until"), o.has("--clear")) {
                 ([], None, false) => report(home.and_then(|h| {
-                    quota_preference_text(quota::preferred(&h, common::unix_now_secs())?)
+                    Ok(quota_preference_text(&quota::preferred(&h, common::unix_now_secs())?))
                 })),
-                ([], None, true) => report(home.and_then(|h| {
-                    quota::clear_preference(&h)?;
-                    quota_preference_text(None)
+                ([] | [_], None, true) => report(home.and_then(|h| {
+                    let pool = o.positional.first().map(String::as_str);
+                    Ok(quota_preference_text(&quota::clear_preference(&h, pool)?))
                 })),
                 ([pool], Some(raw), false) => {
                     // A bare date runs through the end of that local day.
@@ -629,10 +629,10 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                         .or_else(|| parse_until(&format!("{raw}T00:00")).map(|t| t + 86_400))
                         .ok_or_else(|| format!("invalid --until {raw}"))?;
                     report(home.and_then(|h| {
-                        quota_preference_text(Some(quota::prefer(&h, pool, until)?))
+                        Ok(quota_preference_text(&quota::prefer(&h, pool, until)?))
                     }))
                 }
-                _ => return Err("usage: quota prefer [<pool> --until <date|time|3d> | --clear]".into()),
+                _ => return Err("usage: quota prefer [<pool> --until <date|time|3d> | [<pool>] --clear]".into()),
             }
         }
         "quota" if rest.first().is_some_and(|s| s == "use") => {

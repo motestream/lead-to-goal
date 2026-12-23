@@ -1021,7 +1021,17 @@ fn quota_preference_steers_driver_and_workers_until_cleared() {
     assert!(woken.to_string().contains("PREFER claude-weekly until 2099-12-2"), "{woken}");
     assert!(dispatch(&s, "during").contains("claude-sonnet-5-6"));
     let status = tool_json(&s.call("ltg_status", json!({})));
-    assert_eq!(status["quota_preference"]["pool"], "claude-weekly");
+    assert_eq!(status["quota_preferences"][0]["pool"], "claude-weekly");
+
+    // A second pool joins the first, and each can end on its own.
+    assert!(s.cli(&s.repo, &["quota", "prefer", "codex-weekly", "--until", "2099-12-26 15:00"]));
+    let woken = wake(&s).to_string();
+    assert!(woken.contains("PREFER claude-weekly until 2099-12-2"), "{woken}");
+    assert!(woken.contains(", codex-weekly until 2099-12-2"), "{woken}");
+    assert!(s.cli(&s.repo, &["quota", "prefer", "claude-weekly", "--clear"]));
+    let status = tool_json(&s.call("ltg_status", json!({})));
+    assert_eq!(status["quota_preferences"].as_array().unwrap().len(), 1);
+    assert_eq!(status["quota_preferences"][0]["pool"], "codex-weekly");
 
     assert!(s.cli(&s.repo, &["quota", "prefer", "--clear"]));
     assert_eq!(wake(&s)["driver"]["model"], "gemini-4-neon");

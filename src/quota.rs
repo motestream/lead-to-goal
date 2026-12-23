@@ -89,24 +89,56 @@ pub struct Preference {
     pub until: String, // UTC
 }
 
+/// The file keeps the earliest deadline at its top level: sessions still running ltg 2.7 or 2.8
+/// read only that one, and would fail to wake or dispatch on a plain list.
+#[derive(Serialize, Deserialize)]
+struct StoredPreferences {
+    #[serde(flatten)]
+    first: Preference,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Preference>,
+}
+
 fn preference_path(home: &Path) -> PathBuf {
     home.join("quota").join("prefer.json")
 }
 
-/// The preference in force at `now`. An expired one needs no cleanup and reads as none.
-pub fn preferred(home: &Path, now: u64) -> LtgResult<Option<Preference>> {
+/// The preferences in force at `now`, earliest deadline first. Expired ones need no cleanup.
+pub fn preferred(home: &Path, now: u64) -> LtgResult<Vec<Preference>> {
     let raw = match fs::read(preference_path(home)) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
-    let found: Preference = serde_json::from_slice(&raw)?;
-    Ok(common::parse_iso_to_epoch_secs(&found.until)
-        .is_some_and(|t| t > now)
-        .then_some(found))
+    let StoredPreferences { first, more } = serde_json::from_slice(&raw)?;
+    Ok(std::iter::once(first)
+        .chain(more)
+        .filter(|p| common::parse_iso_to_epoch_secs(&p.until).is_some_and(|t| t > now))
+        .collect())
 }
 
-pub fn prefer(home: &Path, pool: &str, until: u64) -> LtgResult<Preference> {
+fn update_preferences(
+    home: &Path,
+    change: impl FnOnce(&mut Vec<Preference>),
+) -> LtgResult<Vec<Preference>> {
+    let file = preference_path(home);
+    let _lock = win::lock_file_exclusive(&file.with_extension("lock"))?;
+    let mut all = preferred(home, common::unix_now_secs())?;
+    change(&mut all);
+    all.sort_by(|a, b| a.until.cmp(&b.until)); // same UTC format throughout
+    if let Some((first, more)) = all.split_first() {
+        let stored = StoredPreferences { first: first.clone(), more: more.to_vec() };
+        win::atomic_write_bytes(&file, &serde_json::to_vec(&stored)?)?;
+    } else if let Err(e) = fs::remove_file(&file)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(all)
+}
+
+/// Adds the pool, or moves its deadline, and returns every preference in force.
+pub fn prefer(home: &Path, pool: &str, until: u64) -> LtgResult<Vec<Preference>> {
     let models = fs::read_to_string(route::ensure_models_toml(home)?)?;
     let pools = route::routed_pools(&models)?;
     if !pools.contains(pool) {
@@ -119,19 +151,18 @@ pub fn prefer(home: &Path, pool: &str, until: u64) -> LtgResult<Preference> {
     if until <= common::unix_now_secs() {
         return Err(LtgError::new("invalid_until", "--until must be in the future"));
     }
-    let preference = Preference {
-        pool: pool.into(),
-        until: common::epoch_secs_to_iso(until),
-    };
-    win::atomic_write_bytes(&preference_path(home), &serde_json::to_vec(&preference)?)?;
-    Ok(preference)
+    update_preferences(home, |all| {
+        all.retain(|p| p.pool != pool);
+        all.push(Preference {
+            pool: pool.into(),
+            until: common::epoch_secs_to_iso(until),
+        });
+    })
 }
 
-pub fn clear_preference(home: &Path) -> LtgResult<()> {
-    match fs::remove_file(preference_path(home)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
+/// Ends one pool's preference, or all of them, and returns what is left.
+pub fn clear_preference(home: &Path, pool: Option<&str>) -> LtgResult<Vec<Preference>> {
+    update_preferences(home, |all| all.retain(|p| pool.is_some_and(|pool| p.pool != pool)))
 }
 
 fn observation(pool: &str, remaining: f64, reset: u64) -> Option<QuotaEntry> {
@@ -517,21 +548,42 @@ fn quota_windows_and_opt_in_profiles() {
 }
 
 #[test]
-fn preference_is_validated_replaced_and_expires_on_its_own() {
+fn preferences_are_validated_combined_and_expire_on_their_own() {
     let home = std::env::temp_dir().join(format!("quota-prefer-{}", win::random_hex(8)));
     fs::create_dir_all(&home).unwrap();
     let now = common::unix_now_secs();
-    assert_eq!(preferred(&home, now).unwrap(), None);
+    let pools = |at: u64| -> Vec<String> {
+        preferred(&home, at).unwrap().into_iter().map(|p| p.pool).collect()
+    };
+    assert!(pools(now).is_empty());
     assert_eq!(prefer(&home, "claude", now + 60).unwrap_err().code, "invalid_pool");
     assert_eq!(prefer(&home, "claude-weekly", now).unwrap_err().code, "invalid_until");
-    prefer(&home, "codex-weekly", now + 60).unwrap();
-    let set = prefer(&home, "claude-weekly", now + 3600).unwrap();
-    assert_eq!(preferred(&home, now).unwrap(), Some(set.clone()));
-    assert_eq!(preferred(&home, now + 3599).unwrap(), Some(set));
-    assert_eq!(preferred(&home, now + 3600).unwrap(), None);
-    clear_preference(&home).unwrap();
-    clear_preference(&home).unwrap();
-    assert_eq!(preferred(&home, now).unwrap(), None);
+
+    // A file written by ltg 2.7 is still read, and a second pool joins it.
+    let old = Preference {
+        pool: "claude-weekly".into(),
+        until: common::epoch_secs_to_iso(now + 3600),
+    };
+    fs::create_dir_all(home.join("quota")).unwrap();
+    fs::write(preference_path(&home), serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(prefer(&home, "codex-weekly", now + 7200).unwrap().len(), 2);
+    assert_eq!(pools(now), ["claude-weekly", "codex-weekly"]);
+    // ltg 2.7 and 2.8 parse the same file as one preference: the earliest.
+    let seen_by_old: Preference =
+        serde_json::from_slice(&fs::read(preference_path(&home)).unwrap()).unwrap();
+    assert_eq!(seen_by_old, old);
+
+    // Each one ends by itself, and naming a pool again only moves its deadline.
+    assert_eq!(pools(now + 3600), ["codex-weekly"]);
+    assert!(pools(now + 7200).is_empty());
+    assert_eq!(prefer(&home, "claude-weekly", now + 9000).unwrap().len(), 2);
+    assert_eq!(pools(now), ["codex-weekly", "claude-weekly"]);
+
+    assert_eq!(clear_preference(&home, Some("codex-weekly")).unwrap().len(), 1);
+    assert_eq!(pools(now), ["claude-weekly"]);
+    assert!(clear_preference(&home, None).unwrap().is_empty());
+    assert!(clear_preference(&home, None).unwrap().is_empty());
+    assert!(pools(now).is_empty());
     let _ = fs::remove_dir_all(home);
 }
 

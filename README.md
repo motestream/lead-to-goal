@@ -140,7 +140,7 @@ ltg guard status|scan|pending
 ltg quota refresh <alias> [--monitor]
 ltg quota use <alias|local>
 ltg quota set <pool> <rem_pct> <reset_iso>  # Update non-secret quota snapshot
-ltg quota prefer <pool> --until <date>      # Spend one subscription first in every project until a date
+ltg quota prefer <pool> --until <date>      # Spend a subscription first in every project until a date; repeat for more
 ltg doctor [--since-ack] [--ack [--issue <id,...>]] [--json]   # Inspect harness health & catalog drift
 ltg doctor defer <provider/model> --reason <text> [--until 3d]  # Schedule a review of a thinly documented model
 ltg doctor resolve <provider/model>                           # Close a review after the lead model re-evaluated it
