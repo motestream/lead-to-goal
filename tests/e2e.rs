@@ -1264,6 +1264,144 @@ fn reminders_surface_on_wake_until_done_and_are_editable() {
 }
 
 #[test]
+fn owner_requests_reach_the_owner_and_their_answers_reach_the_driver() {
+    let s = Scenario::new();
+    let hint = tool_json(&s.call("ltg_settle", json!({"action":"frontier","text":"NEXT wait. Human-only: funding"})));
+    assert!(hint["owner_requests"].as_str().unwrap().contains("ltg_ask"));
+
+    let request = json!({"action":"add","thread_id":"driver","title":"予算の配分","question":"推奨案どおりにしますか",
+        "detail":"口座A 200円","blocks":"12/24の切り替え","due":"2099-12-24",
+        "choices":[{"label":"承認","recommended":true},{"label":"金額を変える","total":300,"fields":[
+            {"name":"口座A","type":"number","unit":"円","default":200},{"name":"口座B","type":"number","unit":"円"}]},"見送る"]});
+    let added = tool_json(&s.call("ltg_ask", request.clone()));
+    assert_eq!(added["asks"][0]["id"], "q0001");
+    assert!(added["notify"].is_null() && added["next"].as_str().unwrap().contains("No owner inbox"));
+    assert!(s.call("ltg_ask", request).to_string().contains("already_exists"));
+    assert_eq!(s.call("ltg_ask", json!({"action":"add","title":"x","question":"y"}))["result"]["isError"], true);
+
+    let bound = tool_json(&s.call("ltg_ask", json!({"action":"bind","thread_id":"mcp:inbox","lang":"ja","label":"alpha"})));
+    assert_eq!(bound["thread_title"], "🔴 要対応1件（12/24まで）｜alpha");
+    let second = tool_json(&s.call("ltg_ask", json!({"action":"add","thread_id":"driver","title":"本体1の起動","question":"本体1のスリープを解除してください",
+        "impact":"all","choices":["済んだ",{"label":"後でやる","keeps_open":true}]})));
+    assert_eq!(second["notify"]["threadId"], "mcp:inbox");
+
+    let shown = tool_json(&s.call("ltg_inbox", json!({"thread_id":"mcp:inbox"})));
+    assert_eq!(shown["open"].as_array().unwrap().len(), 2);
+    assert_eq!(shown["open"][0]["id"], "q0001");
+    assert_eq!(shown["thread_title"], "🔴 要対応2件（12/24まで・停止中）｜alpha");
+    assert!(shown["message"].as_str().unwrap().contains("承認（推奨）／金額を変える／見送る"));
+    assert!(second["notify"]["message"].as_str().unwrap().contains("thread_id=mcp:inbox"));
+    assert!(shown["next"].as_str().unwrap().contains("thread_id=mcp:inbox"));
+    let wrong = tool_json(&s.call("ltg_inbox", json!({"thread_id":"sender"})));
+    assert!(wrong["next"].as_str().unwrap().contains("not the thread_id you passed"));
+
+    // The inbox thread never becomes a driver.
+    let epoch = tool_json(&s.call("ltg_status", json!({})))["epoch"].clone();
+    let refused = tool_json(&s.call("ltg_wake", json!({"thread_id":"mcp:inbox"})));
+    assert_eq!(refused["owner_inbox"], true);
+    assert_eq!(tool_json(&s.call("ltg_status", json!({})))["epoch"], epoch);
+
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})));
+    assert!(wake["wakeup_text"].as_str().unwrap().contains("ASKS       q0001 予算の配分 · due 12/24"));
+    assert!(wake["wakeup_text"].as_str().unwrap().contains("ASKS_OPEN 2"));
+    assert!(wake["asks"]["notify"].is_null());
+
+    // A free-form reply needs the relay's reading of it; an altered or outdated form message is refused.
+    let reply = |text: &str, answers: Value| s.call("ltg_ask", json!({"action":"answer","thread_id":"mcp:inbox","text":text,"answers":answers}));
+    assert!(reply("2は後で", Value::Null).to_string().contains("ask them instead of guessing"));
+    let later = tool_json(&reply("2は後で", json!([{"id":"q0002","choice":"後でやる"}])));
+    assert_eq!((&later["recorded"][0]["status"], &later["open"]), (&json!("open"), &json!(2)));
+    assert_eq!(later["recorded"][0]["reply"]["kind"], "later");
+    assert_eq!(later["deliver"]["threadId"], "driver");
+    let form = "回答（ltg）\n[q0001/1] 予算の配分：金額を変える\n  口座A：250円\n  口座B：50円\n  補足：来週見直す";
+    let signed = |text: &str| format!("{text}\n確認番号 {}", form_code(text));
+    assert!(reply(&signed(form).replace("250", "240"), Value::Null).to_string().contains("altered_text"));
+    let stale = tool_json(&reply(&signed(&form.replace("/1]", "/7]")), Value::Null));
+    assert!(stale["rejected"][0]["reason"].as_str().unwrap().contains("changed after"));
+    let done = tool_json(&reply(&signed(form), Value::Null));
+    assert_eq!(done["recorded"][0]["status"], "answered");
+    assert_eq!(done["recorded"][0]["reply"]["values"], json!({"口座A":"250","口座B":"50"}));
+    assert_eq!(done["recorded"][0]["reply"]["verified"], false);
+    assert_eq!(done["thread_title"], "🔴 要対応1件（停止中）｜alpha");
+
+    let wake = tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})));
+    assert!(wake["wakeup_text"].as_str().unwrap().contains("OWNER_ANSWERED 2"));
+    let answers = wake["asks"]["answers"].as_array().unwrap();
+    let first = answers.iter().find(|a| a["id"] == "q0001").unwrap();
+    assert_eq!(first["reply"]["note"], "来週見直す");
+    assert!(first["reply"]["text"].as_str().unwrap().contains("口座B：50円"));
+    let acked = tool_json(&s.call("ltg_ask", json!({"action":"ack","ids":["q0001","q0002"],"note":"applied"})));
+    assert_eq!((&acked["asks"][0]["status"], &acked["asks"][1]["status"]), (&json!("done"), &json!("open")));
+
+    let gone = tool_json(&s.call("ltg_ask", json!({"action":"withdraw","id":"q0002","note":"woke up by itself"})));
+    assert_eq!(gone["notify"]["threadId"], "mcp:inbox");
+    let empty = tool_json(&s.call("ltg_inbox", json!({"thread_id":"mcp:inbox"})));
+    assert_eq!(empty["thread_title"], "🟢 対応なし｜alpha");
+    assert_eq!(empty["recent"][0]["id"], "q0001");
+    assert!(tool_json(&s.call("ltg_wake", json!({"thread_id":"driver"})))["asks"].is_null());
+    assert!(s.cli(&s.repo, &["ask", "list", "--all"]));
+}
+
+/// The check code `src/asks.html` appends to a form message.
+fn form_code(text: &str) -> String {
+    let units = text.encode_utf16().filter(|u| !char::from_u32(*u as u32).is_some_and(char::is_whitespace));
+    format!("{:08x}", units.fold(0x811c_9dc5_u32, |h, u| (h ^ u as u32).wrapping_mul(0x0100_0193)))
+}
+
+#[test]
+fn owner_answers_need_a_human_message_newer_than_the_request() {
+    let s = Scenario::new();
+    let db = rusqlite::Connection::open(s.home.join("no-statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json);").unwrap();
+    let write = |id: &str, at: &str, by: &str| {
+        db.execute("INSERT INTO orchestration_v2_projection_messages VALUES('inbox',?1,'user',?2,json_object('createdBy',?3))", [id, at, by]).unwrap();
+    };
+    tool_json(&s.call("ltg_ask", json!({"action":"bind","thread_id":"inbox"})));
+    tool_json(&s.call("ltg_ask", json!({"action":"add","title":"Colab","question":"Run both?","choices":["Yes","No"]})));
+    // The relay passes the sender's thread id by mistake; the owner's message in the inbox still counts.
+    let reply = || s.call("ltg_ask", json!({"action":"answer","thread_id":"sender","text":"yes","answers":[{"id":"q0001","choice":"Yes"}]}));
+    write("relay", "2099-01-01T00:00:00.000Z", "agent");
+    assert!(reply().to_string().contains("no_owner_message"));
+    write("before", "2020-01-01T00:00:00.000Z", "user");
+    assert!(tool_json(&reply())["rejected"][0]["reason"].as_str().unwrap().contains("has not written since"));
+    write("after", "2098-01-01T00:00:00.000Z", "user");
+    let ok = tool_json(&reply());
+    assert_eq!(ok["recorded"][0]["reply"]["message_id"], "after");
+    assert_eq!(ok["recorded"][0]["reply"]["verified"], true);
+    assert_eq!(ok["recorded"][0]["reply"]["thread_id"], "inbox");
+    assert_eq!(ok["thread_title"].as_str().unwrap().split(" | ").next(), Some("🟢 Nothing needed"));
+    assert_eq!(ok["message"], "Your answers are recorded and passed on. Nothing else needs you.");
+    // Relaying the same message twice records it once.
+    assert_eq!(tool_json(&reply())["recorded"][0]["status"], "answered");
+    let all = tool_json(&s.call("ltg_ask", json!({"action":"list","include_closed":true})));
+    assert_eq!(all["asks"][0]["last_reply"]["message_id"], "after");
+}
+
+#[test]
+fn owner_form_is_served_as_an_mcp_app() {
+    let tmp = TempDir::new("app");
+    let ask = |id: u64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    let out = mcp_round_trip(tmp.path(), &[
+        ask(1, "initialize", json!({"protocolVersion":"2025-06-18"})),
+        ask(2, "tools/list", json!({})),
+        ask(3, "resources/list", json!({})),
+        ask(4, "resources/read", json!({"uri":"ui://ltg/asks"})),
+        ask(5, "resources/read", json!({"uri":"ui://ltg/other"})),
+    ]);
+    assert!(out[0]["result"]["capabilities"]["resources"].is_object());
+    let tools = out[1]["result"]["tools"].as_array().unwrap();
+    let with_ui: Vec<_> = tools.iter().filter(|t| t["_meta"]["ui"]["resourceUri"].is_string()).collect();
+    assert_eq!(with_ui.len(), 1);
+    assert_eq!((&with_ui[0]["name"], &with_ui[0]["annotations"]["readOnlyHint"]), (&json!("ltg_inbox"), &json!(true)));
+    let uri = &with_ui[0]["_meta"]["ui"]["resourceUri"];
+    assert_eq!(&out[2]["result"]["resources"][0]["uri"], uri);
+    let page = &out[3]["result"]["contents"][0];
+    assert_eq!((&page["uri"], &page["mimeType"]), (uri, &json!("text/html;profile=mcp-app")));
+    assert!(!page["text"].as_str().unwrap().contains("innerHTML"));
+    assert_eq!(out[4]["error"]["code"], -32002);
+}
+
+#[test]
 fn frontier_cap_reality_probe_and_unreviewed_override_work() {
     let s = Scenario::new();
     s.check("['git','status','--short']");

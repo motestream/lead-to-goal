@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner requests</title>
+<!-- Shown by ltg_inbox as an MCP App. Request text is project data: insert it with textContent only. -->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, light-dark(#fff, #161616));
+    --card: var(--color-background-secondary, light-dark(#fff, #1e1e1e));
+    --soft: var(--color-background-tertiary, light-dark(#f1f1f1, #2a2a2a));
+    --ink: var(--color-text-primary, light-dark(#1c1c1c, #f0f0f0));
+    --dim: var(--color-text-secondary, light-dark(#666, #a5a5a5));
+    --line: var(--color-border-primary, light-dark(#ddd, #3a3a3a));
+    --pick: var(--color-background-inverse, light-dark(#1c1c1c, #f0f0f0));
+    --pick-ink: var(--color-text-inverse, light-dark(#fff, #161616));
+    --bad: var(--color-text-danger, light-dark(#b3261e, #f2b8b5));
+    --warn: var(--color-text-warning, light-dark(#8a5300, #f0c37a));
+    --good: var(--color-text-success, light-dark(#1b6e3c, #8fd6a8));
+    --ring: var(--color-ring-primary, #6a8dff);
+    --r: var(--border-radius-md, 10px);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; }
+  body { font-family: var(--font-sans, system-ui, sans-serif); color: var(--ink); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+  #app { padding: 2px; }
+  [hidden] { display: none !important; }
+  .top { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: baseline; margin: 0 0 12px; }
+  .top strong { font-size: 18px; }
+  .top span, .hint { color: var(--dim); font-size: 13px; }
+  .ask { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 16px; margin: 0 0 12px; }
+  .ask.done { border-color: var(--good); }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 13px; color: var(--dim); }
+  .tag { font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; }
+  .tag.due { color: var(--bad); }
+  .tag.stop { color: var(--warn); }
+  h2 { font-size: 16px; line-height: 1.45; margin: 8px 0 4px; }
+  p { margin: 0 0 8px; }
+  .detail { white-space: pre-line; }
+  .why { font-size: 14px; color: var(--dim); }
+  .last { font-size: 14px; border-left: 3px solid var(--line); padding-left: 10px; white-space: pre-line; }
+  fieldset { border: 0; margin: 10px 0 0; padding: 0; min-width: 0; }
+  legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+  .choices label { position: relative; flex: 1 1 140px; min-height: 44px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px 12px; background: var(--soft); border: 1px solid color-mix(in srgb, var(--ink) 28%, transparent); border-radius: var(--r); cursor: pointer; font-weight: 500; }
+  .choices input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .choices label:has(input:checked) { background: var(--pick); color: var(--pick-ink); border-color: var(--pick); }
+  .choices label:has(input:focus-visible), button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .rec { font-size: 12px; margin-left: 6px; opacity: .8; }
+  .extra { margin-top: 12px; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .field { display: block; font-size: 13px; color: var(--dim); }
+  .field input, .field select, .field textarea { display: block; width: 100%; font: inherit; font-size: 16px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; margin-top: 2px; min-height: 42px; }
+  .field input.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .field [aria-invalid=true] { border-color: var(--bad); }
+  .field textarea { min-height: 44px; resize: vertical; field-sizing: content; }
+  .total { margin: 8px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .total.bad, .err { color: var(--bad); }
+  .note { margin-top: 12px; }
+  button { font: inherit; cursor: pointer; border-radius: var(--r); }
+  .send { width: 100%; min-height: 48px; font-weight: 600; font-size: 16px; border: 0; background: var(--pick); color: var(--pick-ink); }
+  .send:disabled { opacity: .45; cursor: default; }
+  .again { width: 100%; min-height: 44px; margin: 0 0 12px; border: 1px solid var(--line); background: var(--soft); color: var(--ink); }
+  .hint { margin: 8px 0 0; }
+  .recent { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; font-size: 14px; color: var(--dim); }
+  .recent p { margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<main id="app" aria-live="polite"></main>
+<script>
+'use strict';
+const TEXT = {
+  ja: {
+    loading: '読み込んでいます…', none: '対応が必要な依頼はありません', open: n => `要対応 ${n}件`, next: d => `最短の期限：${d}`,
+    today: '今日', tomorrow: '明日', until: d => `${d}まで`, late: d => `期限切れ（${d}）`, stopped: '全体が停止中', asked: d => `${d}に依頼`,
+    waits: '待っている作業：', rec: '推奨', legend: t => `${t}への回答`, note: '条件や質問（任意）', optional: '（任意）',
+    last: '前回の回答：', question: '質問を担当へ渡しました：', total: '合計 ', more: d => `（${d}多い）`, less: d => `（${d}少ない）`, badNumber: '数字で入力してください',
+    pick: '回答を選んでください', send: n => `${n}件の回答を送る`, fix: '入力を確認してください', sending: '確認画面で送信してください…', sent: '送信しました',
+    hint: '選んでいない依頼は、そのまま残ります。パスワードやAPIキーは書かないでください。', after: '回答は担当のスレッドへ渡されます。この画面は閉じて大丈夫です。',
+    failed: '送信されませんでした。入力は残っています。もう一度押すか、チャットに直接書いて回答してください。', stale: '依頼が更新されました。最新の内容を表示する',
+    recent: '最近の回答', handled: '対応済み', waiting: '担当が未確認', head: '回答（ltg）', none_picked: '（未選択）', memo: '補足', check: '確認番号', colon: '：', open_b: '（', close_b: '）', comma: '、',
+  },
+  en: {
+    loading: 'Loading…', none: 'Nothing needs you right now', open: n => `${n} to answer`, next: d => `Next deadline: ${d}`,
+    today: 'today', tomorrow: 'tomorrow', until: d => `by ${d}`, late: d => `overdue (${d})`, stopped: 'everything is stopped', asked: d => `asked ${d}`,
+    waits: 'Waiting on this: ', rec: 'recommended', legend: t => `Answer for ${t}`, note: 'Conditions or questions (optional)', optional: ' (optional)',
+    last: 'Your last answer: ', question: 'Question passed on: ', total: 'Total ', more: d => ` (${d} too much)`, less: d => ` (${d} short)`, badNumber: 'Enter a number',
+    pick: 'Pick an answer', send: n => `Send ${n} answer${n === 1 ? '' : 's'}`, fix: 'Check the values', sending: 'Confirm in the dialog…', sent: 'Sent',
+    hint: 'Anything you leave blank stays open. Do not enter passwords or API keys.', after: 'Your answers go to the working thread. You can close this.',
+    failed: 'Not sent. Your input is still here. Try again, or type your answer in the chat.', stale: 'The requests changed. Show the latest',
+    recent: 'Recent answers', handled: 'handled', waiting: 'not picked up yet', head: 'Answers (ltg)', none_picked: '(no choice)', memo: 'Note', check: 'Check', colon: ': ', open_b: ' (', close_b: ')', comma: ', ',
+  },
+};
+const app = document.getElementById('app');
+let T = TEXT.en, data = null, touched = false, sent = false, rows = [];
+
+// ---- Host connection (MCP Apps, JSON-RPC over postMessage) ----
+let seq = 0;
+const waiting = new Map();
+const post = m => parent.postMessage({ jsonrpc: '2.0', ...m }, '*');
+const notify = (method, params = {}) => post({ method, params });
+const request = (method, params, ms) => new Promise((ok, fail) => {
+  const id = ++seq;
+  waiting.set(id, { ok, fail });
+  if (ms) setTimeout(() => waiting.delete(id) && fail(new Error('timeout')), ms);
+  post({ id, method, params });
+});
+addEventListener('message', e => {
+  const m = e.data;
+  if (e.source !== parent || !m || m.jsonrpc !== '2.0') return;
+  if (m.method === undefined) {
+    const w = waiting.get(m.id);
+    if (!w) return;
+    waiting.delete(m.id);
+    m.error ? w.fail(new Error(m.error.message)) : w.ok(m.result || {});
+  } else if (m.method === 'ui/notifications/tool-result') {
+    receive(m.params && m.params.structuredContent);
+  } else if (m.method === 'ui/notifications/host-context-changed') {
+    theme(m.params || {});
+  } else if (m.id !== undefined) {
+    if (m.method === 'ping' || m.method === 'ui/resource-teardown') post({ id: m.id, result: {} });
+    else post({ id: m.id, error: { code: -32601, message: 'Method not found' } });
+  }
+});
+function theme(ctx) {
+  const root = document.documentElement;
+  if (ctx.theme === 'light' || ctx.theme === 'dark') root.style.colorScheme = ctx.theme;
+  for (const [k, v] of Object.entries((ctx.styles && ctx.styles.variables) || {})) if (k.startsWith('--') && v) root.style.setProperty(k, v);
+}
+let height = 0;
+new ResizeObserver(() => {
+  const h = Math.ceil(app.getBoundingClientRect().height) + 4;
+  if (h !== height) notify('ui/notifications/size-changed', { width: innerWidth, height: height = h });
+}).observe(app);
+
+// ---- Helpers ----
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+const day = d => `${d.getMonth() + 1}/${d.getDate()}`;
+const clock = d => `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+function when(iso) {
+  const d = new Date(iso), days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
+  const near = days === 0 ? T.today + ' ' : days === 1 ? T.tomorrow + ' ' : '';
+  return near + day(d) + (clock(d) === '23:59' ? '' : ' ' + clock(d));
+}
+const number = (raw, unit) => {
+  let v = raw.normalize('NFKC').replace(/[,\s]/g, '').replace('−', '-');
+  if (unit && v.endsWith(unit)) v = v.slice(0, -unit.length);
+  return /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : NaN;
+};
+const amount = (n, unit) => n.toLocaleString(T === TEXT.ja ? 'ja-JP' : 'en-US', { maximumFractionDigits: 10 }) + (unit || '');
+// Must match check_code() in ask.rs.
+const checkCode = text => {
+  let h = 0x811c9dc5;
+  for (const c of text.replace(/[\s\u0085]/g, '').split('')) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
+  return h.toString(16).padStart(8, '0');
+};
+const replyText = r => {
+  const values = Object.entries(r.values || {}).map(([k, v]) => `${k} ${v}`).join(T.comma);
+  return (r.choice || '') + (values ? T.open_b + values + T.close_b : '') + (r.note ? (r.choice ? '\n' : '') + r.note : '');
+};
+
+// ---- Rendering ----
+const version = d => JSON.stringify([d.open.map(a => [a.id, a.rev, a.last_reply && a.last_reply.at]), d.recent.map(a => [a.id, a.handled])]);
+function receive(next) {
+  if (!next || !Array.isArray(next.open)) return;
+  next.recent = next.recent || [];
+  const same = data && version(data) === version(next);
+  if (same || sent) return;
+  if (data && touched) return offer(next);
+  render(next);
+}
+function offer(next) {
+  app.querySelector('.again')?.remove();
+  const b = el('button', 'again', T.stale);
+  b.type = 'button';
+  b.onclick = () => render(next);
+  app.prepend(b);
+}
+function render(next) {
+  data = next;
+  touched = false;
+  T = TEXT[data.lang] || TEXT.en;
+  document.documentElement.lang = data.lang;
+  rows = [];
+  app.replaceChildren();
+  const top = el('p', 'top');
+  top.append(el('strong', '', data.open.length ? T.open(data.open.length) : T.none), el('span', '', data.project));
+  const due = data.open.map(a => a.due_at).filter(Boolean).sort()[0];
+  if (due) top.append(el('span', '', T.next(when(due))));
+  app.append(top);
+  if (data.open.length) {
+    // Not a <form>: hosts may sandbox the frame without form submission.
+    const form = el('div');
+    data.open.forEach((a, i) => form.append(card(a, i)));
+    const send = el('button', 'send');
+    send.type = 'button';
+    send.onclick = () => submit(form);
+    form.append(send, el('p', 'hint', T.hint));
+    form.addEventListener('input', () => { touched = true; update(form); });
+    app.append(form);
+    update(form);
+  }
+  if (data.recent.length) {
+    const box = el('section', 'recent');
+    box.append(el('p', '', T.recent));
+    for (const r of data.recent) box.append(el('p', '', `${r.title}${T.colon}${replyText(r.reply).split('\n')[0]}${T.open_b}${r.handled ? T.handled : T.waiting}${T.close_b}`));
+    app.append(box);
+  }
+}
+function card(a, i) {
+  const box = el('section', 'ask'), meta = el('div', 'meta');
+  if (a.due_at) meta.append(el('span', 'tag due', new Date(a.due_at) < new Date() ? T.late(when(a.due_at)) : T.until(when(a.due_at))));
+  if (a.impact === 'all') meta.append(el('span', 'tag stop', T.stopped));
+  meta.append(el('span', '', a.title), el('span', '', T.asked(day(new Date(a.asked_at)))));
+  box.append(meta, el('h2', '', a.question));
+  if (a.detail) box.append(el('p', 'detail', a.detail));
+  if (a.blocks) box.append(el('p', 'why', T.waits + a.blocks));
+  const r = a.last_reply;
+  if (r) box.append(el('p', 'last', (r.kind === 'question' ? T.question : T.last) + replyText(r) + `${T.open_b}${day(new Date(r.at))} ${clock(new Date(r.at))}${T.close_b}`));
+
+  const set = el('fieldset'), choices = el('div', 'choices');
+  set.append(el('legend', '', T.legend(a.title)), choices);
+  const row = { ask: a, box, radios: [], extras: [] };
+  a.choices.forEach((c, j) => {
+    const label = el('label'), input = el('input'), text = el('span', '', c.label);
+    input.type = 'radio';
+    input.name = 'a' + i;
+    input.value = j;
+    // A second tap on the chosen button clears it.
+    input.addEventListener('click', () => {
+      if (row.last === j) { input.checked = false; row.last = undefined; input.dispatchEvent(new Event('input', { bubbles: true })); } else row.last = j;
+    });
+    if (c.recommended) text.append(el('span', 'rec', T.rec));
+    label.append(input, text);
+    choices.append(label);
+    row.radios.push(input);
+    const extra = c.fields && el('div', 'extra');
+    row.extras.push(extra ? { node: extra, inputs: c.fields.map(f => field(f, extra)) } : null);
+    if (extra) {
+      const grid = el('div', 'fields');
+      grid.append(...extra.childNodes);
+      extra.append(grid);
+      if (c.fields.some(f => f.type === 'number') && c.total !== undefined) extra.append(el('p', 'total'));
+      extra.hidden = true;
+    }
+  });
+  box.append(set, ...row.extras.filter(Boolean).map(x => x.node));
+  const note = el('label', 'field note', T.note);
+  row.note = el('textarea');
+  row.note.rows = 1;
+  row.note.maxLength = 2000;
+  note.append(row.note);
+  box.append(note);
+  rows.push(row);
+  return box;
+}
+function field(f, into) {
+  const label = el('label', 'field', f.name + (f.unit ? T.open_b + f.unit + T.close_b : '') + (f.optional ? T.optional : ''));
+  const input = el(f.type === 'select' ? 'select' : 'input');
+  if (f.type === 'select') {
+    if (f.default === undefined) input.append(new Option('', ''));
+    for (const o of f.options) input.append(new Option(o, o));
+  } else {
+    input.type = f.type === 'date' ? 'date' : 'text';
+    if (f.type === 'number') {
+      input.className = 'num';
+      input.inputMode = 'decimal';
+      input.addEventListener('change', () => { const n = number(input.value, f.unit); if (!Number.isNaN(n)) input.value = amount(n); });
+    }
+  }
+  if (f.default !== undefined) input.value = f.type === 'number' ? amount(Number(f.default)) : f.default;
+  label.append(input);
+  into.append(label);
+  return { f, input };
+}
+const picked = row => row.radios.findIndex(r => r.checked);
+const enteredOk = ({ f, input }) => {
+  const v = input.value.trim();
+  return v === '' ? Boolean(f.optional) : f.type !== 'number' || !Number.isNaN(number(v, f.unit));
+};
+function update(form) {
+  let n = 0, ok = true;
+  for (const row of rows) {
+    const j = picked(row), extra = row.extras[j];
+    row.extras.forEach((x, k) => { if (x) x.node.hidden = k !== j; });
+    const answered = j >= 0 || row.note.value.trim() !== '';
+    row.box.classList.toggle('done', answered);
+    if (answered) n++;
+    if (!extra) continue;
+    for (const x of extra.inputs) {
+      const good = enteredOk(x);
+      x.input.setAttribute('aria-invalid', String(!good));
+      if (!good) ok = false;
+    }
+    const line = extra.node.querySelector('.total');
+    if (line) {
+      const nums = extra.inputs.filter(x => x.f.type === 'number'), unit = nums[0].f.unit, goal = row.ask.choices[j].total;
+      const sum = nums.reduce((s, x) => s + (x.input.value.trim() === '' && x.f.optional ? 0 : number(x.input.value, x.f.unit)), 0);
+      const gap = sum - goal, good = Math.abs(gap) < 1e-6;
+      line.classList.toggle('bad', !good);
+      line.textContent = Number.isNaN(sum) ? T.badNumber
+        : T.total + amount(sum, unit) + (good ? '' : (T === TEXT.ja ? ' ／ ' : ' / ') + amount(goal, unit) + (gap > 0 ? T.more : T.less)(amount(Math.abs(gap), unit)));
+      if (!good) ok = false;
+    }
+  }
+  const send = form.querySelector('.send');
+  send.disabled = n === 0 || !ok;
+  send.textContent = n === 0 ? T.pick : ok ? T.send(n) : T.fix;
+}
+function compose() {
+  const lines = [T.head];
+  for (const row of rows) {
+    const j = picked(row), memo = row.note.value.trim();
+    if (j < 0 && !memo) continue;
+    lines.push(`[${row.ask.id}/${row.ask.rev}] ${row.ask.title}${T.colon}${j < 0 ? T.none_picked : row.ask.choices[j].label}`);
+    for (const { f, input } of row.extras[j]?.inputs || []) {
+      const v = input.value.trim().replace(/\s+/g, ' ');
+      if (v) lines.push(`  ${f.name}${T.colon}${f.type === 'number' ? amount(number(v, f.unit), f.unit) : v}`);
+    }
+    if (memo) lines.push(`  ${T.memo}${T.colon}${memo.split(/\r?\n/).map((l, k) => (k ? '    ' : '') + l.trim()).join('\n')}`);
+  }
+  const text = lines.join('\n');
+  return `${text}\n${T.check} ${checkCode(text)}`;
+}
+async function submit(form) {
+  const send = form.querySelector('.send');
+  if (send.disabled) return;
+  const text = compose();
+  form.querySelector('.err')?.remove();
+  send.disabled = true;
+  send.textContent = T.sending;
+  try {
+    const result = await request('ui/message', { role: 'user', content: [{ type: 'text', text }] });
+    if (result.isError) throw new Error('declined');
+    sent = true;
+    const done = el('p', 'top');
+    done.append(el('strong', '', T.sent), el('span', '', T.after));
+    app.replaceChildren(done);
+    for (const row of rows) {
+      const j = picked(row);
+      if (j >= 0 || row.note.value.trim()) app.append(el('p', '', `${row.ask.title}${T.colon}${j >= 0 ? row.ask.choices[j].label : row.note.value.trim()}`));
+    }
+  } catch {
+    update(form);
+    const err = el('p', 'err', T.failed);
+    err.setAttribute('role', 'alert');
+    send.after(err);
+  }
+}
+
+// ---- Start ----
+app.append(el('p', 'hint', T.loading));
+request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'ltg-asks', version: '1' }, appCapabilities: {} }).then(async r => {
+  theme(r.hostContext || {});
+  notify('ui/notifications/initialized');
+  // An old form in the chat history may list settled requests. Ask for the current ones when possible.
+  for (let i = 0; !data && i < 40; i++) await new Promise(ok => setTimeout(ok, 250));
+  if (!data || !data.cwd || !(r.hostCapabilities && r.hostCapabilities.serverTools)) return;
+  const latest = await request('tools/call', { name: 'ltg_inbox', arguments: { cwd: data.cwd } }, 20000);
+  if (!latest.isError) receive(latest.structuredContent);
+}).catch(() => {});
+</script>
+</body>
+</html>

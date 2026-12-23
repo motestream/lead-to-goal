@@ -276,3 +276,24 @@ CREATE TABLE IF NOT EXISTS reminders (
     updated_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(enabled, next_due_at);
+-- 7. asks: requests only the owner can answer. Each stays open until answered, handled or withdrawn.
+CREATE TABLE IF NOT EXISTS asks (
+    id           TEXT PRIMARY KEY,                        -- e.g. "q0001"
+    title        TEXT NOT NULL,
+    question     TEXT NOT NULL,
+    detail       TEXT,
+    blocks       TEXT,                                    -- What waits for the answer
+    impact       TEXT NOT NULL DEFAULT 'part' CHECK (impact IN ('none', 'part', 'all')),
+    choices_json TEXT NOT NULL,                           -- [{"label","recommended"?,"keeps_open"?,"fields"?,"total"?}]
+    due_at       TEXT,                                    -- UTC
+    thread_id    TEXT,                                    -- Asking thread
+    status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'done', 'withdrawn')),
+    unread       INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)), -- Reply the driver has not acknowledged
+    rev          INTEGER NOT NULL DEFAULT 1,              -- Bumped when the content changes; stale forms are refused
+    replies_json TEXT NOT NULL DEFAULT '[]',
+    note         TEXT,                                    -- How the driver handled or why it withdrew the request
+    asked_at     TEXT NOT NULL,                           -- Last content change
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asks_status ON asks(status, unread, due_at);

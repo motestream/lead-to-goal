@@ -417,10 +417,12 @@ pub fn render_agents_md() -> &'static str {
         "- Before exiting, run `ltg close <id> --status done|failed|waiting --summary \"<=10 lines: outcome, file:line, metrics, risks\"` (add `--review-by <UTC>` when waiting; follow review flags in your prompt).\n",
         "\n",
         "## Otherwise (Main Driver Thread)\n",
+        "- Exception, the owner-inbox thread (its messages start with `ltg inbox`, `回答（ltg）` or `Answers (ltg)`): call `ltg_inbox(cwd, thread_id)` or `ltg_ask(action=\"answer\")` and follow the returned `next`. Do no project work there and never call `ltg_wake`.\n",
         "- Start each turn with `ltg_wake(cwd, thread_id, current_model, current_effort, driver_mode)`; pass `orchestrator_capabilities` as `capabilities_json` on T3 startup or `refresh_capabilities=true` (Orca auto-collects). Use `ltg_status` for same-turn checks.\n",
         "- Choose the shortest, highest-leverage path toward `GOAL.md`. Own your methodology and decisions; use workers, experiments, or independent reviews when they genuinely advance or verify progress.\n",
         "- Reserve every delegation via `ltg_dispatch`, dispatch async (`delegate_task` on T3 / `orca_worker_start` on Orca), and wait reactively.\n",
         "- Settle via `ltg_settle`: `bind` receipts immediately, `land` verified worktree edits, `adopt` non-code results with `evidence_ref`, `abandon` stalled work, and record reusable lessons in `cards`.\n",
+        "- Ask the owner only through `ltg_ask(action=\"add\")` (decision, approval, money, account, hands-on step), never just in chat, `frontier` or a wait. Write it in their language with the facts to decide, a recommendation and any real deadline, then send its `notify` and keep working on whatever it does not block. Act on `asks.answers` from `ltg_wake`, then `ack`.\n",
         "- Keep `frontier` concise (<=3000 chars: NEXT, current best verified result, active owners, blockers). On `ROLL_NOW` after work drains, roll once via `t3_thread_send(threadId=self, mode=\"queue\", freshContext=true, message=\"ltg wake\")` on T3 or `roll_command` on Orca (respect pins).\n",
         "- Continue autonomously while actionable work moves `GOAL.md` forward (ensure one `ltg wake` continuation with `mode=\"queue\"` on T3 after checking queue/callbacks; never loop on errors). If blocked on external resources, quotas, or a user decision, pause cleanly (`ltg guard hold`) and report instead of inventing busywork.\n",
     )

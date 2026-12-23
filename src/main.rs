@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod ask;
 pub mod common;
 pub mod catalog;
 pub mod db;
@@ -61,6 +62,8 @@ const USAGE: &str = "usage: ltg <command>
   reminder add [<id>] --name <text> (--prompt <text> | --prompt-file <p>) (--every 12h | --times 09:00,21:00 [--weekdays mon,thu] [--monthdays 1,15] | --at <time>) [--utc-offset local|+09:00] [--kind <kind>] [--first-due now|6h|<time>] [--disable]
   reminder update <id> [any add option] [--next-due now|6h|<time>] [--enable|--disable]
   reminder done <id> [--note <text>] | reminder snooze <id> --until 6h|<time> | reminder remove <id>
+  ask list [--cwd <dir>] [--all] [--json]
+  ask <add|update|answer|ack|withdraw|bind> [<id>] --file <args.json> [--cwd <dir>]
   orca capabilities [--json]
   self-install [--from <path>] [--force]
   --version | --help";
@@ -506,6 +509,32 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 } else {
                     pretty(&result)
                 }
+            })())
+        }
+        "ask" => {
+            let o = Opts::parse(rest, &["--cwd", "--file"], &["--all", "--json"])?;
+            if !o.rest.is_empty() || !(1..=2).contains(&o.positional.len()) {
+                return Err("usage: ltg ask <list|add|update|answer|ack|withdraw|bind> [id] [--file <args.json>]".into());
+            }
+            report((|| {
+                // The file holds the same arguments as the `ltg_ask` tool.
+                let mut args = match o.get("--file") {
+                    Some(path) => serde_json::from_str::<Value>(redact::decode_console_bytes(&std::fs::read(path)?).trim_start_matches('\u{feff}'))?,
+                    None => json!({}),
+                };
+                if !args.is_object() {
+                    return Err(LtgError::new("usage", "--file must hold one JSON object"));
+                }
+                args["cwd"] = json!(cwd_of(&o)?);
+                args["action"] = json!(o.positional[0]);
+                if let Some(id) = o.positional.get(1) {
+                    args["id"] = json!(id);
+                }
+                if o.has("--all") {
+                    args["include_closed"] = json!(true);
+                }
+                let result = mcp::handle_tool_call("ltg_ask", &args)?;
+                if o.positional[0] == "list" && !o.has("--json") { Ok(ask::format_list(&result)) } else { pretty(&result) }
             })())
         }
         "x" => runner::run_exec_cli(parse_exec(rest)?),

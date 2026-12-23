@@ -106,6 +106,8 @@ cargo build --release
 | `ltg_status` | Summarize verification rate, overrides, worktrees, cards, and quotas |
 | `ltg_relay` | [Normal, Relay and Swarm](docs/research-modes.md) for opt-in, budgeted optimization. Read the decision, reserve isolated or explicitly context-only legs, measure and confirm one candidate, then require independent review before landing |
 | `ltg_reminder` | List, add, update, remove, complete or snooze project reminders: prompts on an interval, local weekday/day-of-month/time slots, or a single time, listed by `ltg_wake` once due (replaces host scheduled tasks; see [operations](docs/operations.md#reminders-instead-of-scheduled-tasks)) |
+| `ltg_ask` | Register what only the owner can settle (decisions, approvals, money, accounts, hands-on steps), record the owner's own replies and hand them back to the driver (see [owner requests](docs/operations.md#owner-requests)) |
+| `ltg_inbox` | Show the open requests as a form in the project's owner-inbox thread, with plain text for clients that cannot show it |
 
 ## CLI Commands (Workers & Operators)
 
@@ -122,6 +124,9 @@ ltg close <attempt_id> --status done|failed|waiting --summary "..."
 ltg wt gc [--cwd <dir>] [--apply --confirmed-terminal <attempt_id>]           # Garbage-collect pending worktrees
 ltg reminder list|add|update|remove|done|snooze [id] [--every 12h | --times 09:00 [--weekdays mon] [--monthdays 1] | --at <time>] ...
                                             # Manage reminders surfaced by ltg_wake once due
+ltg ask list [--all] [--json]               # What is waiting on the owner
+ltg ask add|update|answer|ack|withdraw|bind [id] --file <args.json>
+                                            # Same arguments as the ltg_ask tool
 ltg relay decide --objective <id>           # Read-only recommendation for a trusted research objective
 ltg relay status --relay <id>               # Campaign state, evidence and next action
 ltg upgrade [--cwd <dir>] [--apply]

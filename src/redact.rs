@@ -171,6 +171,11 @@ pub(crate) fn sensitive_text(text: &str) -> bool {
     sanitize_text(text).1 != 0
 }
 
+/// `text` with secret-like values replaced; line breaks are kept.
+pub(crate) fn redact_text(text: &str) -> String {
+    sanitize_text(text).0
+}
+
 fn sanitize_text(text: &str) -> (String, usize) {
     static BEGIN: OnceLock<Regex> = OnceLock::new();
     static END: OnceLock<Regex> = OnceLock::new();

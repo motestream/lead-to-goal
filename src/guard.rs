@@ -198,7 +198,7 @@ fn reason(g: &Guard, s: &Snapshot, next: bool, now: u64) -> &'static str {
     "ready"
 }
 
-fn valid(id: &str) -> bool {
+pub fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 512
         && id
@@ -474,6 +474,22 @@ pub fn paused_state(layout: &RepoLayout) -> Option<&'static str> {
     None
 }
 
+/// Id and time of the newest message a human wrote in `thread`. Never reads its text.
+pub fn last_human_message(thread: &str) -> LtgResult<Option<(String, u64)>> {
+    Ok(newest_human_message(&t3()?, thread)?)
+}
+
+fn newest_human_message(db: &Connection, thread: &str) -> rusqlite::Result<Option<(String, u64)>> {
+    db.query_row(
+        "SELECT message_id, unixepoch(created_at) FROM orchestration_v2_projection_messages
+         WHERE thread_id=?1 AND role='user' AND json_extract(payload_json,'$.createdBy') IS NOT 'agent'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        [thread],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 pub fn driver_thread(layout: &RepoLayout) -> LtgResult<Option<String>> {
     let path = layout.root.join(FILE);
     if !path.try_exists()? { return Ok(None); }
@@ -560,6 +576,23 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn newest_human_message_skips_agents_and_other_threads() {
+        let (c, _) = fixture();
+        assert_eq!(newest_human_message(&c, "t").unwrap(), None);
+        c.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_messages VALUES
+            ('t','old','user','2026-12-22T00:00:00.000Z','{"createdBy":"user"}'),
+            ('t','new','user','2026-12-23T00:00:00.500Z','{"createdBy":"user"}'),
+            ('t','relay','user','2026-12-23T01:00:00.000Z','{"createdBy":"agent"}'),
+            ('t','reply','assistant','2026-12-23T02:00:00.000Z','{}'),
+            ('u','other','user','2026-12-23T03:00:00.000Z','{"createdBy":"user"}');"#,
+        )
+        .unwrap();
+        let at = common::parse_iso_to_epoch_secs("2026-12-23T00:00:00Z").unwrap();
+        assert_eq!(newest_human_message(&c, "t").unwrap(), Some(("new".into(), at)));
+    }
+
     #[test]
     fn interrupted_is_not_a_crash() {
         let (c, mut g) = fixture();

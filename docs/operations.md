@@ -77,6 +77,29 @@ ltg reminder remove review
 
 `update` changes only the given fields. Changing one schedule part keeps the others; an empty value clears `weekdays` or `monthdays`. A new schedule is re-anchored on the last completion. `next_due_at` (on update) and `snooze` set the next due time directly. Prompts are data from the project and never rank above `RULES.md`. They are stored in the repository's state database, so they survive session rolls and host changes but are not committed to Git.
 
+## Owner requests
+
+A long autonomous run buries questions to the owner in chat. LTG keeps them in a ledger instead, and one owner-inbox thread per project shows them. Its name says whether anything needs the owner, for example `🔴 要対応2件（12/24まで・停止中）｜alpha` or `🟢 対応なし｜alpha`.
+
+1. The driver calls `ltg_ask(action="add")` with a `title`, a `question`, the `choices`, and when useful `detail`, `blocks`, `impact` and a real deadline in `due`. It then calls `t3_thread_send` with the returned `notify` and keeps working on whatever the request does not block.
+2. The inbox thread calls `ltg_inbox`. The owner sees a form with one card per request, picks answers, adds conditions or questions, and sends them as one chat message. Requests left blank stay open. Clients without MCP App support show the same requests as text, and the owner replies in their own words.
+3. The inbox thread passes that message unchanged to `ltg_ask(action="answer")`. LTG records it and returns `deliver`, a message that wakes the main driver.
+4. `ltg_wake` lists the replies in `asks.answers` with the flag `OWNER_ANSWERED n`. The driver acts on each and calls `ltg_ask(action="ack", id, note)`.
+
+A choice can ask for values through `fields` (`text`, `number`, `date` or `select`). `total` is the sum its number fields must reach. Set `keeps_open` on a choice that does not settle the request, such as doing it later. A note without a choice counts as a question: the request stays open, and the driver answers by updating it.
+
+LTG accepts a reply only when a human wrote in the thread after the request last changed. It checks the time and author of the message in T3's database and never reads its text. If that database is unreadable, the reply is stored with `verified: false`. A form message ends with a check code, so a relay that changes a word or an amount is refused. A decision on a request that changed after the form was shown is refused too, and the owner sees it again. Requests must not contain secrets, and the form asks the owner not to enter any.
+
+Set up the inbox once per project. Create a T3 thread on Claude or Codex, the providers whose tool forms T3 shows. A small model is enough. Then bind it and send it the `notify` message of the first request, or ask it for `ltg inbox`:
+
+```powershell
+'{"thread_id":"<thread id>","lang":"ja","label":"alpha"}' | Out-File -Encoding utf8 bind.json
+ltg ask bind --file bind.json --cwd <root>
+ltg ask list --cwd <root>
+```
+
+The inbox thread never becomes a driver: `ltg_wake` refuses it without advancing the epoch. If the inbox misses a change for ten minutes, or an unanswered request comes within a day of its deadline, the next `ltg_wake` returns `asks.notify` so the driver refreshes it. Saving a frontier that mentions an owner-only blocker while no request is open returns a hint to register it.
+
 ## Usage, inventories and diagnosis
 
 Use `ltg quota refresh desktop --monitor` once for the local Codex, Antigravity and Claude Code CLI profiles. Select `ltg quota use desktop` only in projects using those subscriptions. Different accounts require separate aliases. `ltg quota use local` returns to project-only readings. The last monitored alias is refreshed by each scheduled `ltg models check`. Only pool name, remaining percent and observation/reset timestamps are shared. For unsupported providers enter verified readings with `ltg quota set <pool> <percent> <UTC-reset>`, mark confirmed exhaustion without a reset timestamp via `ltg quota exhaust <pool>` (or `ltg_settle(action="quota", pool=..., status="exhausted")`), or keep them unknown. Missing readings are distinct from zero. To spend one subscription first in every project until a date, use [`ltg quota prefer`](routing-and-economics.md#spending-one-subscription-first). Explicit model requests retain the critical-only reserve and empty-pool stop.
