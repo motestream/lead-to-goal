@@ -225,10 +225,12 @@ fn parse_agy(v: &Value) -> Readings {
         if w["disabled"] == true && w["reset_time"].is_null() {
             continue;
         }
+        // agy reports a barely used window as slightly more than full, such as 1.0025.
         let remaining = w["remaining_fraction"]
             .as_f64()
-            .filter(|n| (0.0..=1.0).contains(n))
-            .ok_or("percentage")?;
+            .filter(|n| (0.0..=1.05).contains(n))
+            .ok_or("percentage")?
+            .min(1.0);
         let reset = w["reset_time"]
             .as_str()
             .and_then(common::parse_iso_to_epoch_secs)
@@ -719,6 +721,26 @@ fn malformed_active_windows_are_not_hidden_by_valid_peers() {
             .parse(&json!({"command":{"data":{"groups":[{"buckets":[weekly,enabled]}]}}}))
             .is_err()
     );
+}
+
+#[test]
+fn antigravity_window_slightly_above_full_reads_as_full() {
+    let reset = common::epoch_secs_to_iso(common::unix_now_secs() + 7200);
+    let parse = |weekly: f64| {
+        Antigravity.parse(&json!({"command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":weekly,"reset_time":reset},
+            {"id":"gemini-5h","remaining_fraction":0.5,"reset_time":reset}
+        ]}]}}}))
+    };
+    let parsed = parse(1.0025).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].pool, "gemini-weekly");
+    assert_eq!(parsed[0].remaining_pct, 100.);
+    assert_eq!(parsed[1].remaining_pct, 50.);
+    // A larger excess, such as a switch to percentages, is still a format change.
+    for bad in [1.06, 80., -0.01] {
+        assert_eq!(parse(bad).unwrap_err(), "percentage");
+    }
 }
 
 #[test]
